@@ -1,10 +1,42 @@
-//! Pure 2D geometric and collision helpers.
-//!
-//! Kept free of rendering and I/O so it can be moved directly into the
-//! `simulation` crate in Issue #4.
+//! Pure 2D geometric and collision helpers with no rendering or I/O dependencies.
 
-use macroquad::prelude::{Rect, Vec2, vec2};
+use crate::config::physics::DISTANCE_EPSILON_SQ;
+use glam::{Vec2, vec2};
 use std::f32::consts::{PI, TAU};
+
+/// Axis-aligned 2D rectangle used for static arena geometry and bounds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    #[must_use]
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    #[must_use]
+    pub const fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    #[must_use]
+    pub const fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    #[must_use]
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.x <= other.right()
+            && self.right() >= other.x
+            && self.y <= other.bottom()
+            && self.bottom() >= other.y
+    }
+}
 
 /// Shortest signed angular difference from `from` to `to`, wrapped to `(-PI, PI]`.
 #[must_use]
@@ -25,7 +57,7 @@ pub fn resolve_circle_rect(pos: &mut Vec2, radius: f32, rect: &Rect) -> bool {
         return false;
     }
 
-    if dist_sq > 1e-6 {
+    if dist_sq > DISTANCE_EPSILON_SQ {
         // Center is outside the rect: push along the contact normal for smooth wall sliding.
         *pos = closest + delta / dist_sq.sqrt() * radius;
     } else {
@@ -51,7 +83,6 @@ pub fn resolve_circle_rect(pos: &mut Vec2, radius: f32, rect: &Rect) -> bool {
 
 /// Pushes a circle (`pos`, `radius`) out of a static circle (`other_pos`, `other_radius`).
 /// Returns `true` if they overlapped.
-#[allow(dead_code)]
 pub fn resolve_circle_circle(
     pos: &mut Vec2,
     radius: f32,

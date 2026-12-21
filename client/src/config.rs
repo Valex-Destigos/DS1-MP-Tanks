@@ -1,37 +1,8 @@
-//! Centralized tuning constants, network settings, and visual palette for the client.
+//! Client-only display, network, HUD, and visual palette constants.
+//!
+//! Gameplay/arena constants live in `simulation::config`.
 
-use macroquad::prelude::{Color, Vec2};
-
-/// Arena dimensions and layout constants.
-pub mod arena {
-    use super::*;
-
-    pub const SIZE: Vec2 = Vec2::new(3000.0, 2000.0);
-    pub const BORDER_THICKNESS: f32 = 40.0;
-    pub const GRID_SPACING: f32 = 100.0;
-    pub const SPAWN_POS: Vec2 = Vec2::new(250.0, 250.0);
-    pub const SPAWN_SAFE_RADIUS: f32 = 200.0;
-    pub const ROCK_COUNT: usize = 45;
-    pub const ROCK_RADIUS_RANGE: (f32, f32) = (18.0, 45.0);
-    pub const ROCK_PLACEMENT_ATTEMPTS: usize = 2000;
-    pub const RNG_SEED: u64 = 42;
-}
-
-/// Tank geometry and tread constants.
-pub mod tank {
-    use super::*;
-
-    pub const COLLISION_RADIUS: f32 = 22.0;
-    pub const MIN_AIM_DIST_SQ: f32 = 1.0;
-
-    pub const HULL_SIZE: Vec2 = Vec2::new(42.0, 26.0);
-    pub const TREAD_SIZE: Vec2 = Vec2::new(48.0, 10.0);
-    pub const TREAD_LATERAL_OFFSET: f32 = 15.0;
-    pub const TREAD_CLEAT_SPACING: f32 = 8.0;
-    pub const TURRET_RADIUS: f32 = 11.0;
-    pub const BARREL_LENGTH: f32 = 34.0;
-    pub const BARREL_WIDTH: f32 = 7.0;
-}
+use macroquad::prelude::Color;
 
 /// Window and camera smoothing constants.
 pub mod view {
@@ -69,6 +40,13 @@ pub mod render {
     pub const CROSSHAIR_INNER_GAP: f32 = 5.0;
     pub const CROSSHAIR_OUTER_LEN: f32 = 15.0;
     pub const CROSSHAIR_LINE_WIDTH: f32 = 1.5;
+
+    pub const IMPACT_BASE_RADIUS: f32 = 6.0;
+    pub const IMPACT_EXPAND_RADIUS: f32 = 14.0;
+    pub const IMPACT_MAX_ALPHA: f32 = 0.8;
+    pub const IMPACT_COLOR_R: f32 = 1.0;
+    pub const IMPACT_COLOR_G: f32 = 0.6;
+    pub const IMPACT_COLOR_B: f32 = 0.2;
 }
 
 /// Screen-space HUD box and typography layout.
@@ -103,6 +81,7 @@ pub mod palette {
     pub const BARREL: Color = Color::from_rgba(40, 70, 35, 255);
     pub const TURRET: Color = Color::from_rgba(95, 150, 80, 255);
 
+    pub const BULLET: Color = Color::from_rgba(255, 220, 120, 255);
     pub const CROSSHAIR: Color = Color::from_rgba(255, 255, 255, 180);
     pub const HUD_BG: Color = Color::from_rgba(0, 0, 0, 140);
 }

@@ -32,10 +32,23 @@ pub struct TankSnapshot {
     pub aim_angle: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct BulletSnapshot {
+    pub position: Vec2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct ImpactSnapshot {
+    pub position: Vec2,
+    pub ttl: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct ServerSnapshot {
     pub tick: u64,
     pub tanks: Vec<TankSnapshot>,
+    pub bullets: Vec<BulletSnapshot>,
+    pub impacts: Vec<ImpactSnapshot>,
 }
 
 pub fn serialize_packet(packet: &Packet) -> Result<Vec<u8>, Error> {
@@ -75,6 +88,13 @@ mod tests {
         let server_snap = ServerSnapshot {
             tick: 1000,
             tanks: vec![tank1_snap, tank2_snap],
+            bullets: vec![BulletSnapshot {
+                position: Vec2::new(400.0, 200.0),
+            }],
+            impacts: vec![ImpactSnapshot {
+                position: Vec2::new(510.0, 305.0),
+                ttl: 0.15,
+            }],
         };
 
         vec![

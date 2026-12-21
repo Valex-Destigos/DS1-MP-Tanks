@@ -4,16 +4,16 @@ mod camera;
 mod config;
 mod input;
 mod net;
-mod physics;
 mod render;
 mod state;
 
 use crate::camera::ViewportCamera;
-use crate::config::{arena, view};
+use crate::config::view;
 use crate::input::InputSampler;
 use crate::net::NetworkClient;
 use crate::state::ClientState;
 use macroquad::prelude::*;
+use simulation::config::arena;
 
 fn window_conf() -> Conf {
     Conf {
