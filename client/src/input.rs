@@ -53,6 +53,7 @@ impl InputSampler {
             frame: InputFrame {
                 seq,
                 move_dir,
+                aim_world,
                 shoot,
             },
             aim_world,

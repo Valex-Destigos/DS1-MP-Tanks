@@ -2,25 +2,34 @@ use glam::Vec2;
 use postcard::Error;
 use serde::{Deserialize, Serialize};
 
+/// Maximum UDP datagram payload buffer size shared by client and server.
+pub const MAX_DATAGRAM_BYTES: usize = 2048;
+
+/// Default local shard server UDP endpoint (used before dynamic discovery).
+pub const DEFAULT_SERVER_ADDR: &str = "127.0.0.1:8001";
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub enum Packet {
     Input(InputFrame),
     TankSnap(TankSnapshot),
     ServerSnap(ServerSnapshot),
+    AssignTank(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 pub struct InputFrame {
     pub seq: u32,
     pub move_dir: Vec2,
+    pub aim_world: Vec2,
     pub shoot: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, Default)]
 pub struct TankSnapshot {
     pub id: u32,
     pub position: Vec2,
     pub rotation: f32,
+    pub aim_angle: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -42,37 +51,39 @@ mod tests {
     use super::*;
 
     fn setup() -> Vec<Packet> {
-        let mut packets = Vec::with_capacity(3);
-
         let frame = InputFrame {
             seq: 1,
             move_dir: Vec2::new(1.0, 3.0),
-            shoot: false,
+            aim_world: Vec2::new(500.0, 250.0),
+            shoot: true,
         };
 
         let tank1_snap = TankSnapshot {
             id: 420,
             position: Vec2::new(345.67, 111.222),
             rotation: 0.69,
+            aim_angle: 1.25,
         };
 
         let tank2_snap = TankSnapshot {
             id: 69,
             position: Vec2::new(2340.344, 12.432),
             rotation: 0.333,
+            aim_angle: -0.5,
         };
 
         let server_snap = ServerSnapshot {
             tick: 1000,
-            tanks: vec![tank1_snap.clone(), tank2_snap.clone()],
+            tanks: vec![tank1_snap, tank2_snap],
         };
 
-        packets.push(Packet::Input(frame));
-        packets.push(Packet::TankSnap(tank1_snap));
-        packets.push(Packet::TankSnap(tank2_snap));
-        packets.push(Packet::ServerSnap(server_snap));
-
-        packets
+        vec![
+            Packet::Input(frame),
+            Packet::TankSnap(tank1_snap),
+            Packet::TankSnap(tank2_snap),
+            Packet::ServerSnap(server_snap),
+            Packet::AssignTank(420),
+        ]
     }
 
     #[test]

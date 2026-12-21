@@ -3,6 +3,7 @@
 mod camera;
 mod config;
 mod input;
+mod net;
 mod physics;
 mod render;
 mod state;
@@ -10,25 +11,27 @@ mod state;
 use crate::camera::ViewportCamera;
 use crate::config::{arena, view};
 use crate::input::InputSampler;
-use crate::state::GameState;
+use crate::net::NetworkClient;
+use crate::state::ClientState;
 use macroquad::prelude::*;
 
 fn window_conf() -> Conf {
     Conf {
-        window_title: "MP Tanks".to_owned(),
+        window_title: view::WINDOW_TITLE.to_owned(),
         window_width: view::WINDOW_WIDTH,
         window_height: view::WINDOW_HEIGHT,
         window_resizable: true,
-        sample_count: 4,
+        sample_count: view::MSAA_SAMPLES,
         ..Default::default()
     }
 }
 
 #[macroquad::main(window_conf)]
 async fn main() {
-    let mut state = GameState::new();
+    let mut state = ClientState::new();
     let mut camera = ViewportCamera::new(arena::SPAWN_POS);
     let mut input = InputSampler::new();
+    let mut network = NetworkClient::connect().expect("Failed to initialize UDP client socket.");
 
     loop {
         let dt = get_frame_time().min(view::MAX_DT);
@@ -38,10 +41,11 @@ async fn main() {
             break;
         }
 
-        // In Issue #3, `cmd.frame` will also be sent over UDP and `state` will
-        // reconcile against incoming `protocol::ServerSnapshot`s.
-        state.step(&cmd, dt);
-        camera.follow(state.player.pos, dt);
+        network.poll_packets(&mut state);
+        network.send_input_if_due(dt, cmd.frame);
+
+        state.update_local_aim(cmd.aim_world);
+        camera.follow(state.focus_pos(), dt);
 
         render::render_frame(&state, &camera, cmd.aim_world);
 

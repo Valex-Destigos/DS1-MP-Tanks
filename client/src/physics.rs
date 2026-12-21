@@ -51,6 +51,7 @@ pub fn resolve_circle_rect(pos: &mut Vec2, radius: f32, rect: &Rect) -> bool {
 
 /// Pushes a circle (`pos`, `radius`) out of a static circle (`other_pos`, `other_radius`).
 /// Returns `true` if they overlapped.
+#[allow(dead_code)]
 pub fn resolve_circle_circle(
     pos: &mut Vec2,
     radius: f32,
