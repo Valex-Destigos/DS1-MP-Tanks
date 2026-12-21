@@ -1,9 +1,12 @@
 //! Stateless rendering functions for world entities and HUD overlay.
 
 use crate::camera::ViewportCamera;
-use crate::config::{arena, hud, palette, render as draw, tank};
-use crate::state::{ClientState, RenderTank, WorldMap};
+use crate::config::{hud, palette, render as draw};
+use crate::state::{ClientState, RenderTank};
 use macroquad::prelude::*;
+use simulation::WorldMap;
+use simulation::config::{arena, bullet, tank};
+use simulation::physics::Rect as SimRect;
 
 /// Renders the entire frame (world space followed by screen-space HUD).
 pub fn render_frame(state: &ClientState, camera: &ViewportCamera, aim_world: Vec2) {
@@ -15,6 +18,7 @@ pub fn render_frame(state: &ClientState, camera: &ViewportCamera, aim_world: Vec
 
     draw_grid(&view);
     let drawn_obstacles = draw_obstacles(&state.map, camera);
+    draw_bullets_and_impacts(state, camera);
     for tank_state in state.tanks.values() {
         draw_tank(tank_state);
     }
@@ -59,10 +63,11 @@ fn draw_grid(view: &Rect) {
 
 fn draw_obstacles(map: &WorldMap, camera: &ViewportCamera) -> usize {
     let view = camera.visible_rect();
+    let sim_view = SimRect::new(view.x, view.y, view.w, view.h);
     let mut drawn = 0;
 
     for wall in &map.walls {
-        if wall.overlaps(&view) {
+        if wall.overlaps(&sim_view) {
             draw_rectangle(wall.x, wall.y, wall.w, wall.h, palette::WALL_FILL);
             draw_rectangle_lines(
                 wall.x,
@@ -91,6 +96,26 @@ fn draw_obstacles(map: &WorldMap, camera: &ViewportCamera) -> usize {
     }
 
     drawn
+}
+
+fn draw_bullets_and_impacts(state: &ClientState, camera: &ViewportCamera) {
+    for b in &state.bullets {
+        if camera.is_circle_visible(b.position, bullet::RADIUS) {
+            draw_circle(b.position.x, b.position.y, bullet::RADIUS, palette::BULLET);
+        }
+    }
+
+    for impact in &state.impacts {
+        let life_ratio = (impact.ttl / bullet::IMPACT_LIFETIME).clamp(0.0, 1.0);
+        let radius = draw::IMPACT_BASE_RADIUS + (1.0 - life_ratio) * draw::IMPACT_EXPAND_RADIUS;
+        let color = Color::new(
+            draw::IMPACT_COLOR_R,
+            draw::IMPACT_COLOR_G,
+            draw::IMPACT_COLOR_B,
+            life_ratio * draw::IMPACT_MAX_ALPHA,
+        );
+        draw_circle(impact.position.x, impact.position.y, radius, color);
+    }
 }
 
 fn draw_tank(tank_state: &RenderTank) {
@@ -155,6 +180,7 @@ fn draw_hull(tank_state: &RenderTank, forward: Vec2) {
         },
     );
 
+    // Front glacis stripe so the hull's front orientation is unmistakable
     let front_marker =
         tank_state.pos + forward * (tank::HULL_SIZE.x * draw::HULL_STRIPE_OFFSET_RATIO);
     draw_rectangle_ex(
@@ -223,15 +249,13 @@ fn draw_hud(state: &ClientState, drawn_obstacles: usize) {
             t.pos.y,
             state.tanks.len()
         ),
-        None => format!(
-            "Tank: waiting for server... | Active tanks: {}",
-            state.tanks.len()
-        ),
+        None => format!("Tank: waiting for server... | Active tanks: {}", state.tanks.len()),
     };
 
     let lines = [
         format!("FPS: {} | {tick_text}", get_fps()),
         tank_text,
+        format!("Bullets alive: {}", state.bullets.len()),
         format!(
             "Obstacles in viewport: {drawn_obstacles} / {}",
             state.map.total_obstacles()

@@ -1,7 +1,8 @@
 //! Viewport camera controller with smooth target tracking and frustum culling.
 
-use crate::config::{arena, view};
+use crate::config::view;
 use macroquad::prelude::*;
+use simulation::config::arena;
 
 /// Manages the 2D world-space camera and viewport bounds.
 pub struct ViewportCamera {

@@ -1,47 +1,40 @@
 //! Authoritative UDP shard server event loop and packet routing.
 
-use crate::config::{game, net};
+use crate::config::net;
 use crate::session::ClientRegistry;
-use glam::Vec2;
-use protocol::{self, InputFrame, Packet, ServerSnapshot, TankSnapshot};
-use std::collections::BTreeMap;
+use protocol::{self, InputFrame, Packet};
+use simulation::World;
 use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::time::{self, MissedTickBehavior};
 
-/// Single-shard authoritative UDP game server (minimal in-memory tank state for Issue #3).
+/// Single-shard authoritative UDP game server.
 pub struct ShardServer {
     socket: UdpSocket,
-    tick: u64,
-    next_tank_id: u32,
-    tanks: BTreeMap<u32, TankSnapshot>,
-    inputs: BTreeMap<u32, InputFrame>,
+    world: World,
     clients: ClientRegistry,
     buf: [u8; net::RECV_BUF_SIZE],
     client_timeout: Duration,
 }
 
 impl ShardServer {
-    /// Binds the UDP socket to `bind_addr` and initializes an empty tank registry.
+    /// Binds the UDP socket to `bind_addr` and initializes an empty simulation world.
     pub async fn bind(bind_addr: &str) -> io::Result<Self> {
         let socket = UdpSocket::bind(bind_addr).await?;
         println!("Shard server listening on {bind_addr}");
 
         Ok(Self {
             socket,
-            tick: 0,
-            next_tank_id: game::INITIAL_TANK_ID,
-            tanks: BTreeMap::new(),
-            inputs: BTreeMap::new(),
+            world: World::new(),
             clients: ClientRegistry::new(),
             buf: [0u8; net::RECV_BUF_SIZE],
             client_timeout: Duration::from_secs_f32(net::CLIENT_TIMEOUT_SECS),
         })
     }
 
-    /// Runs the combined UDP receive + fixed-rate snapshot tick loop indefinitely.
+    /// Runs the combined UDP receive + fixed-rate simulation tick loop indefinitely.
     pub async fn run(&mut self) -> io::Result<()> {
         let mut tick_interval = time::interval(Duration::from_secs_f32(net::TICK_DT));
         tick_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -78,27 +71,14 @@ impl ShardServer {
 
     async fn handle_input(&mut self, addr: SocketAddr, frame: InputFrame) {
         let now = Instant::now();
-        let next_tank_id = &mut self.next_tank_id;
-        let tanks = &mut self.tanks;
-
-        let (session, joined) = self.clients.get_or_insert_with(addr, now, || {
-            let id = *next_tank_id;
-            *next_tank_id = next_tank_id.wrapping_add(1);
-            tanks.insert(
-                id,
-                TankSnapshot {
-                    id,
-                    position: game::SPAWN_POS,
-                    rotation: 0.0,
-                    aim_angle: 0.0,
-                },
-            );
-            id
-        });
+        let world = &mut self.world;
+        let (session, joined) = self
+            .clients
+            .get_or_insert_with(addr, now, || world.spawn_tank());
 
         let tank_id = session.tank_id;
         if session.accept_seq(frame.seq) {
-            self.inputs.insert(tank_id, frame);
+            world.set_input(tank_id, frame);
         }
 
         if joined {
@@ -117,26 +97,22 @@ impl ShardServer {
             .prune_timed_out(Instant::now(), self.client_timeout)
         {
             println!("Client {addr} (tank #{tank_id}) timed out");
-            self.tanks.remove(&tank_id);
-            self.inputs.remove(&tank_id);
+            self.world.remove_tank(tank_id);
         }
 
         if self.clients.is_empty() {
             return;
         }
 
-        self.step_tanks(net::TICK_DT);
+        self.world.step(net::TICK_DT);
 
-        let snapshot = Packet::ServerSnap(ServerSnapshot {
-            tick: self.tick,
-            tanks: self.tanks.values().copied().collect(),
-        });
+        let snapshot = Packet::ServerSnap(self.world.snapshot());
         let Ok(bytes) = protocol::serialize_packet(&snapshot) else {
             eprintln!("Failed to serialize ServerSnapshot");
             return;
         };
 
-        let resend_assignment = self.tick.is_multiple_of(net::ASSIGN_RESEND_TICKS);
+        let resend_assignment = self.world.tick.is_multiple_of(net::ASSIGN_RESEND_TICKS);
         let recipients: Vec<(SocketAddr, u32)> = self
             .clients
             .iter()
@@ -151,24 +127,6 @@ impl ShardServer {
                 eprintln!("Failed to send snapshot to {addr}: {err}");
             }
         }
-    }
-
-    fn step_tanks(&mut self, dt: f32) {
-        for (id, tank) in &mut self.tanks {
-            let Some(input) = self.inputs.get(id) else {
-                continue;
-            };
-            if input.move_dir.length_squared() > game::INPUT_DEADZONE_SQ {
-                let dir = input.move_dir.normalize();
-                tank.position += dir * game::TANK_SPEED * dt;
-                tank.rotation = dir.to_angle();
-            }
-            let to_aim: Vec2 = input.aim_world - tank.position;
-            if to_aim.length_squared() > game::MIN_AIM_DIST_SQ {
-                tank.aim_angle = to_aim.to_angle();
-            }
-        }
-        self.tick += 1;
     }
 
     async fn send_packet(&self, packet: &Packet, addr: SocketAddr) {

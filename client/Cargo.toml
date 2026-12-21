@@ -7,3 +7,4 @@ edition = "2024"
 glam.workspace = true
 macroquad.workspace = true
 protocol.workspace = true
+simulation.workspace = true
