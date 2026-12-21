@@ -10,4 +10,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 protocol = { path = "protocol" }
 simulation = { path = "simulation" }
 matchmaster = { path = "matchmaster" }
-
+tokio = { version = "1.54.1", features = [
+    "rt-multi-thread",
+    "net",
+    "time",
+    "macros",
+] }

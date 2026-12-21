@@ -1,12 +1,12 @@
 //! Stateless rendering functions for world entities and HUD overlay.
 
 use crate::camera::ViewportCamera;
-use crate::config::{arena, bullet, palette, tank};
-use crate::state::{GameState, Tank, WorldMap};
+use crate::config::{arena, hud, palette, render as draw, tank};
+use crate::state::{ClientState, RenderTank, WorldMap};
 use macroquad::prelude::*;
 
 /// Renders the entire frame (world space followed by screen-space HUD).
-pub fn render_frame(state: &GameState, camera: &ViewportCamera, aim_world: Vec2) {
+pub fn render_frame(state: &ClientState, camera: &ViewportCamera, aim_world: Vec2) {
     clear_background(palette::BACKGROUND);
 
     // --- World Space ---
@@ -15,8 +15,9 @@ pub fn render_frame(state: &GameState, camera: &ViewportCamera, aim_world: Vec2)
 
     draw_grid(&view);
     let drawn_obstacles = draw_obstacles(&state.map, camera);
-    draw_bullets_and_impacts(state, camera);
-    draw_tank(&state.player);
+    for tank_state in state.tanks.values() {
+        draw_tank(tank_state);
+    }
     draw_crosshair(aim_world);
 
     // --- Screen Space (HUD) ---
@@ -31,13 +32,27 @@ fn draw_grid(view: &Rect) {
 
     let mut x = x_start;
     while x <= view.right() {
-        draw_line(x, view.y, x, view.bottom(), 1.0, palette::GRID_LINE);
+        draw_line(
+            x,
+            view.y,
+            x,
+            view.bottom(),
+            draw::GRID_LINE_WIDTH,
+            palette::GRID_LINE,
+        );
         x += spacing;
     }
 
     let mut y = y_start;
     while y <= view.bottom() {
-        draw_line(view.x, y, view.right(), y, 1.0, palette::GRID_LINE);
+        draw_line(
+            view.x,
+            y,
+            view.right(),
+            y,
+            draw::GRID_LINE_WIDTH,
+            palette::GRID_LINE,
+        );
         y += spacing;
     }
 }
@@ -49,7 +64,14 @@ fn draw_obstacles(map: &WorldMap, camera: &ViewportCamera) -> usize {
     for wall in &map.walls {
         if wall.overlaps(&view) {
             draw_rectangle(wall.x, wall.y, wall.w, wall.h, palette::WALL_FILL);
-            draw_rectangle_lines(wall.x, wall.y, wall.w, wall.h, 2.0, palette::WALL_OUTLINE);
+            draw_rectangle_lines(
+                wall.x,
+                wall.y,
+                wall.w,
+                wall.h,
+                draw::OBSTACLE_OUTLINE_WIDTH,
+                palette::WALL_OUTLINE,
+            );
             drawn += 1;
         }
     }
@@ -61,7 +83,7 @@ fn draw_obstacles(map: &WorldMap, camera: &ViewportCamera) -> usize {
                 rock.pos.x,
                 rock.pos.y,
                 rock.radius,
-                2.0,
+                draw::OBSTACLE_OUTLINE_WIDTH,
                 palette::ROCK_OUTLINE,
             );
             drawn += 1;
@@ -71,32 +93,22 @@ fn draw_obstacles(map: &WorldMap, camera: &ViewportCamera) -> usize {
     drawn
 }
 
-fn draw_bullets_and_impacts(state: &GameState, camera: &ViewportCamera) {
-    for b in &state.bullets {
-        if camera.is_circle_visible(b.pos, bullet::RADIUS) {
-            draw_circle(b.pos.x, b.pos.y, bullet::RADIUS, palette::BULLET);
-        }
-    }
-
-    for impact in &state.impacts {
-        let life_ratio = impact.ttl / bullet::IMPACT_LIFETIME;
-        let radius = 6.0 + (1.0 - life_ratio) * 14.0;
-        let color = Color::new(1.0, 0.6, 0.2, life_ratio * 0.8);
-        draw_circle(impact.pos.x, impact.pos.y, radius, color);
-    }
-}
-
-fn draw_tank(tank_state: &Tank) {
+fn draw_tank(tank_state: &RenderTank) {
     let forward = Vec2::from_angle(tank_state.hull_angle);
     let right = forward.perp();
 
-    // Left and right tracks with scrolling tread cleats
+    draw_tracks(tank_state, forward, right);
+    draw_hull(tank_state, forward);
+    draw_turret(tank_state);
+}
+
+fn draw_tracks(tank_state: &RenderTank, forward: Vec2, right: Vec2) {
     let phases = [
         (-1.0, tank_state.left_tread_phase),
         (1.0, tank_state.right_tread_phase),
     ];
     let half_tread_len = tank::TREAD_SIZE.x * 0.5;
-    let half_tread_width = tank::TREAD_SIZE.y * 0.5 - 1.0;
+    let half_tread_width = tank::TREAD_SIZE.y * 0.5 - draw::TREAD_CLEAT_INSET;
 
     for (side_sign, phase) in phases {
         let track_center = tank_state.pos + right * (tank::TREAD_LATERAL_OFFSET * side_sign);
@@ -112,18 +124,25 @@ fn draw_tank(tank_state: &Tank) {
             },
         );
 
-        // Draw animated cleats along the length of the track
         let mut offset = -half_tread_len + phase;
         while offset <= half_tread_len {
             let cleat_center = track_center + forward * offset;
             let p1 = cleat_center - right * half_tread_width;
             let p2 = cleat_center + right * half_tread_width;
-            draw_line(p1.x, p1.y, p2.x, p2.y, 2.0, palette::TREAD_CLEAT);
+            draw_line(
+                p1.x,
+                p1.y,
+                p2.x,
+                p2.y,
+                draw::TREAD_CLEAT_WIDTH,
+                palette::TREAD_CLEAT,
+            );
             offset += tank::TREAD_CLEAT_SPACING;
         }
     }
+}
 
-    // Main armored hull
+fn draw_hull(tank_state: &RenderTank, forward: Vec2) {
     draw_rectangle_ex(
         tank_state.pos.x,
         tank_state.pos.y,
@@ -136,21 +155,22 @@ fn draw_tank(tank_state: &Tank) {
         },
     );
 
-    // Front glacis stripe so the hull's front orientation is unmistakable
-    let front_marker = tank_state.pos + forward * (tank::HULL_SIZE.x * 0.36);
+    let front_marker =
+        tank_state.pos + forward * (tank::HULL_SIZE.x * draw::HULL_STRIPE_OFFSET_RATIO);
     draw_rectangle_ex(
         front_marker.x,
         front_marker.y,
-        5.0,
-        tank::HULL_SIZE.y - 6.0,
+        draw::HULL_STRIPE_WIDTH,
+        tank::HULL_SIZE.y - draw::HULL_STRIPE_HEIGHT_INSET,
         DrawRectangleParams {
             offset: vec2(0.5, 0.5),
             rotation: tank_state.hull_angle,
             color: palette::HULL_FRONT_STRIPE,
         },
     );
+}
 
-    // Turret barrel & dome
+fn draw_turret(tank_state: &RenderTank) {
     let barrel_end = tank_state.pos + Vec2::from_angle(tank_state.aim_angle) * tank::BARREL_LENGTH;
     draw_line(
         tank_state.pos.x,
@@ -169,52 +189,49 @@ fn draw_tank(tank_state: &Tank) {
 }
 
 fn draw_crosshair(pos: Vec2) {
-    draw_circle_lines(pos.x, pos.y, 10.0, 1.5, palette::CROSSHAIR);
-    draw_line(
-        pos.x - 15.0,
+    draw_circle_lines(
+        pos.x,
         pos.y,
-        pos.x - 5.0,
-        pos.y,
-        1.5,
+        draw::CROSSHAIR_RADIUS,
+        draw::CROSSHAIR_LINE_WIDTH,
         palette::CROSSHAIR,
     );
-    draw_line(
-        pos.x + 5.0,
-        pos.y,
-        pos.x + 15.0,
-        pos.y,
-        1.5,
-        palette::CROSSHAIR,
-    );
-    draw_line(
-        pos.x,
-        pos.y - 15.0,
-        pos.x,
-        pos.y - 5.0,
-        1.5,
-        palette::CROSSHAIR,
-    );
-    draw_line(
-        pos.x,
-        pos.y + 5.0,
-        pos.x,
-        pos.y + 15.0,
-        1.5,
-        palette::CROSSHAIR,
-    );
+    for dir in [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y] {
+        let inner = pos + dir * draw::CROSSHAIR_INNER_GAP;
+        let outer = pos + dir * draw::CROSSHAIR_OUTER_LEN;
+        draw_line(
+            inner.x,
+            inner.y,
+            outer.x,
+            outer.y,
+            draw::CROSSHAIR_LINE_WIDTH,
+            palette::CROSSHAIR,
+        );
+    }
 }
 
-fn draw_hud(state: &GameState, drawn_obstacles: usize) {
-    let gear = if state.player.reversing { "REV" } else { "FWD" };
-    let lines = [
-        format!("FPS: {}", get_fps()),
-        format!(
-            "Tank: ({:.0}, {:.0}) | Speed: {:.0} ({gear})",
-            state.player.pos.x,
-            state.player.pos.y,
-            state.player.linear_speed.abs()
+fn draw_hud(state: &ClientState, drawn_obstacles: usize) {
+    let tick_text = match state.server_tick {
+        Some(tick) => format!("Server tick: {tick}"),
+        None => "Server tick: waiting for snapshot...".to_owned(),
+    };
+    let tank_text = match state.local_tank() {
+        Some(t) => format!(
+            "Tank #{}: ({:.0}, {:.0}) | Active tanks: {}",
+            t.id,
+            t.pos.x,
+            t.pos.y,
+            state.tanks.len()
         ),
-        format!("Bullets alive: {}", state.bullets.len()),
+        None => format!(
+            "Tank: waiting for server... | Active tanks: {}",
+            state.tanks.len()
+        ),
+    };
+
+    let lines = [
+        format!("FPS: {} | {tick_text}", get_fps()),
+        tank_text,
         format!(
             "Obstacles in viewport: {drawn_obstacles} / {}",
             state.map.total_obstacles()
@@ -222,10 +239,22 @@ fn draw_hud(state: &GameState, drawn_obstacles: usize) {
         "WASD/Arrows: drive | Mouse: aim | LMB/Space: fire | Esc: quit".to_owned(),
     ];
 
-    let box_height = 22.0 * lines.len() as f32 + 10.0;
-    draw_rectangle(8.0, 8.0, 600.0, box_height, palette::HUD_BG);
+    let box_height = hud::LINE_HEIGHT * lines.len() as f32 + hud::PADDING_Y;
+    draw_rectangle(
+        hud::ORIGIN_X,
+        hud::ORIGIN_Y,
+        hud::WIDTH,
+        box_height,
+        palette::HUD_BG,
+    );
 
     for (i, line) in lines.iter().enumerate() {
-        draw_text(line, 16.0, 30.0 + 22.0 * i as f32, 22.0, WHITE);
+        draw_text(
+            line,
+            hud::TEXT_X,
+            hud::TEXT_BASE_Y + hud::LINE_HEIGHT * i as f32,
+            hud::FONT_SIZE,
+            WHITE,
+        );
     }
 }
