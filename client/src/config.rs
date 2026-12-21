@@ -16,13 +16,54 @@ pub mod view {
 
 /// UDP client socket and input transmission settings.
 pub mod net {
-    pub const BIND_ADDR: &str = "127.0.0.1:0";
+    pub const BIND_ADDR: &str = "0.0.0.0:0";
+    pub const BIND_ADDR_V6: &str = "[::]:0";
     pub const SERVER_ADDR: &str = protocol::DEFAULT_SERVER_ADDR;
     pub const RECV_BUF_SIZE: usize = protocol::MAX_DATAGRAM_BYTES;
 
     /// Rate at which player input packets are sent to the server.
     pub const PACKET_RATE_HZ: f32 = 30.0;
     pub const PACKET_INTERVAL: f32 = 1.0 / PACKET_RATE_HZ;
+
+    /// Resolves the target shard server address from CLI arg #1 or `SERVER_ADDR`.
+    ///
+    /// A bare host or IPv4 address (e.g. `"203.0.113.10"`) defaults to `protocol::DEFAULT_SERVER_PORT`.
+    pub fn resolve_server_addr() -> String {
+        let raw = std::env::args()
+            .nth(1)
+            .unwrap_or_else(|| SERVER_ADDR.to_owned());
+        normalize_server_addr(&raw)
+    }
+
+    pub fn normalize_server_addr(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.contains(':') {
+            trimmed.to_owned()
+        } else {
+            format!("{trimmed}:{}", protocol::DEFAULT_SERVER_PORT)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::net;
+
+    #[test]
+    fn normalize_server_addr_appends_default_port_when_missing() {
+        assert_eq!(
+            net::normalize_server_addr("203.0.113.10"),
+            "203.0.113.10:25565"
+        );
+        assert_eq!(
+            net::normalize_server_addr("play.example.com"),
+            "play.example.com:25565"
+        );
+        assert_eq!(
+            net::normalize_server_addr("203.0.113.10:25565"),
+            "203.0.113.10:25565"
+        );
+    }
 }
 
 /// World-space stroke widths, markers, and crosshair geometry.

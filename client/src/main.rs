@@ -31,7 +31,9 @@ async fn main() {
     let mut state = ClientState::new();
     let mut camera = ViewportCamera::new(arena::SPAWN_POS);
     let mut input = InputSampler::new();
-    let mut network = NetworkClient::connect().expect("Failed to initialize UDP client socket.");
+    let server_addr = config::net::resolve_server_addr();
+    let mut network =
+        NetworkClient::connect(&server_addr).expect("Failed to initialize UDP client socket.");
 
     loop {
         let dt = get_frame_time().min(view::MAX_DT);

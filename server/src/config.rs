@@ -2,7 +2,7 @@
 
 /// UDP socket and authoritative tick-loop settings.
 pub mod net {
-    pub const BIND_ADDR: &str = protocol::DEFAULT_SERVER_ADDR;
+    pub const BIND_ADDR: &str = protocol::DEFAULT_SERVER_BIND_ADDR;
     pub const RECV_BUF_SIZE: usize = protocol::MAX_DATAGRAM_BYTES;
 
     /// Fixed server simulation and snapshot broadcast frequency.

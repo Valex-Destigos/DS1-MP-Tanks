@@ -5,8 +5,14 @@ use serde::{Deserialize, Serialize};
 /// Maximum UDP datagram payload buffer size shared by client and server.
 pub const MAX_DATAGRAM_BYTES: usize = 2048;
 
-/// Default local shard server UDP endpoint (used before dynamic discovery).
-pub const DEFAULT_SERVER_ADDR: &str = "127.0.0.1:8001";
+/// Default UDP port for the shard server (matches forwarded UDP port 25565).
+pub const DEFAULT_SERVER_PORT: u16 = 25565;
+
+/// Default wildcard UDP bind address so the shard server accepts LAN and forwarded WAN traffic.
+pub const DEFAULT_SERVER_BIND_ADDR: &str = "0.0.0.0:25565";
+
+/// Default local shard server UDP endpoint for clients (used before dynamic discovery).
+pub const DEFAULT_SERVER_ADDR: &str = "127.0.0.1:25565";
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub enum Packet {

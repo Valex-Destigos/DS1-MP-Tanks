@@ -4,7 +4,7 @@ use crate::config::net;
 use crate::state::ClientState;
 use protocol::{InputFrame, Packet};
 use std::io;
-use std::net::UdpSocket;
+use std::net::{ToSocketAddrs, UdpSocket};
 
 /// Manages the client's non-blocking UDP socket and input send cadence.
 pub struct NetworkClient {
@@ -15,11 +15,24 @@ pub struct NetworkClient {
 }
 
 impl NetworkClient {
-    /// Binds an ephemeral local UDP socket and connects it to the configured shard server.
-    pub fn connect() -> io::Result<Self> {
-        let socket = UdpSocket::bind(net::BIND_ADDR)?;
+    /// Binds an ephemeral UDP socket on any interface and connects it to `server_addr`.
+    pub fn connect(server_addr: &str) -> io::Result<Self> {
+        let remote = server_addr.to_socket_addrs()?.next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Could not resolve server address: {server_addr}"),
+            )
+        })?;
+        let bind_addr = if remote.is_ipv6() {
+            net::BIND_ADDR_V6
+        } else {
+            net::BIND_ADDR
+        };
+
+        let socket = UdpSocket::bind(bind_addr)?;
         socket.set_nonblocking(true)?;
-        socket.connect(net::SERVER_ADDR)?;
+        socket.connect(remote)?;
+        println!("Connected UDP client to {remote}");
 
         Ok(Self {
             socket,
