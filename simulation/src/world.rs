@@ -64,6 +64,14 @@ impl Impact {
     }
 }
 
+/// Scheduled respawn timer for a collected power-up slot.
+#[derive(Clone, Copy, Debug)]
+pub struct PendingPowerUpRespawn {
+    pub id: u32,
+    pub kind: PowerUpKind,
+    pub remaining_secs: f32,
+}
+
 /// Authoritative server-side simulation world for a sector or full arena.
 #[derive(Clone, Debug)]
 pub struct World {
@@ -76,6 +84,8 @@ pub struct World {
     pub bullets: Vec<Bullet>,
     pub impacts: Vec<Impact>,
     pub powerups: BTreeMap<u32, (Vec2, PowerUpKind)>,
+    pending_powerup_respawns: Vec<PendingPowerUpRespawn>,
+    powerup_rng: u64,
     pub scores: BTreeMap<u32, u32>,
     pub match_active: bool,
     pending_events: Vec<GameEvent>,
@@ -91,14 +101,17 @@ impl Default for World {
 }
 
 impl World {
-    /// Creates a new simulation world with the deterministic arena map.
+    /// Creates a new simulation world with the default deterministic power-up seed.
     #[must_use]
     pub fn new() -> Self {
-        let mut powerups = BTreeMap::new();
-        for (id, pos, kind) in powerup::INITIAL_PADS {
-            powerups.insert(id, (pos, kind));
-        }
-        Self {
+        Self::with_powerup_seed(powerup::DEFAULT_SEED)
+    }
+
+    /// Creates a new simulation world spawning initial power-ups at random tank-reachable
+    /// positions seeded by `powerup_seed`.
+    #[must_use]
+    pub fn with_powerup_seed(powerup_seed: u64) -> Self {
+        let mut world = Self {
             tick: 0,
             map: WorldMap::generate(arena::SPAWN_POS),
             tanks: BTreeMap::new(),
@@ -106,23 +119,83 @@ impl World {
             ghost_tanks: BTreeMap::new(),
             bullets: Vec::new(),
             impacts: Vec::new(),
-            powerups,
+            powerups: BTreeMap::new(),
+            pending_powerup_respawns: Vec::new(),
+            powerup_rng: powerup_seed,
             scores: BTreeMap::new(),
             match_active: true,
             pending_events: Vec::new(),
             next_tank_id: arena::INITIAL_TANK_ID,
+        };
+        for (id, kind) in powerup::SPAWN_KINDS {
+            let pos = world.sample_reachable_powerup_pos();
+            world.powerups.insert(id, (pos, kind));
         }
+        world
     }
 
     /// Creates a world whose auto-assigned tank IDs are namespaced by `node_id`
     /// so independent shards never mint colliding tank IDs.
     #[must_use]
     pub fn for_node(node_id: NodeId) -> Self {
+        Self::for_node_with_seed(node_id, powerup::DEFAULT_SEED)
+    }
+
+    /// Creates a node-namespaced world with an explicit power-up spawn RNG seed.
+    #[must_use]
+    pub fn for_node_with_seed(node_id: NodeId, powerup_seed: u64) -> Self {
         let prefix = ((node_id & 0x0FFF) as u32) << 16;
         Self {
             next_tank_id: prefix | arena::INITIAL_TANK_ID,
-            ..Self::new()
+            ..Self::with_powerup_seed(powerup_seed)
         }
+    }
+
+    /// Replaces active power-ups with the authoritative set broadcast by the Matchmaster.
+    pub fn sync_initial_powerups(&mut self, powerups: &[PowerUpSnapshot]) {
+        self.powerups.clear();
+        self.pending_powerup_respawns.clear();
+        for pu in powerups {
+            self.powerups.insert(pu.id, (pu.position, pu.kind));
+        }
+    }
+
+    /// Returns `true` when at least one collected power-up is waiting to respawn.
+    #[must_use]
+    pub fn has_pending_powerup_respawns(&self) -> bool {
+        !self.pending_powerup_respawns.is_empty()
+    }
+
+    fn next_rng_u64(&mut self) -> u64 {
+        self.powerup_rng = self.powerup_rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.powerup_rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn sample_reachable_powerup_pos(&mut self) -> Vec2 {
+        let spots = self.map.reachable_spawn_spots();
+        if spots.is_empty() {
+            return arena::SPAWN_POS;
+        }
+        let min_sep_sq = powerup::MIN_SPAWN_SEPARATION * powerup::MIN_SPAWN_SEPARATION;
+        let count = spots.len();
+        let mut fallback = spots[0];
+
+        for _ in 0..64 {
+            let idx = (self.next_rng_u64() as usize) % count;
+            let candidate = self.map.reachable_spawn_spots()[idx];
+            fallback = candidate;
+            let too_close = self
+                .powerups
+                .values()
+                .any(|(pos, _)| pos.distance_squared(candidate) < min_sep_sq);
+            if !too_close {
+                return candidate;
+            }
+        }
+        fallback
     }
 
     /// Spawns a new tank cycling across the arena's symmetric spawn points.
@@ -309,6 +382,7 @@ impl World {
                 position,
                 kind,
             } => {
+                self.pending_powerup_respawns.retain(|p| p.id != powerup_id);
                 self.powerups.insert(powerup_id, (position, kind));
             }
             GameEvent::PowerUpCollected {
@@ -320,6 +394,12 @@ impl World {
                 if let Some(tank) = self.tanks.get_mut(&tank_id) {
                     tank.apply_powerup(kind);
                 }
+                self.pending_powerup_respawns.retain(|p| p.id != powerup_id);
+                self.pending_powerup_respawns.push(PendingPowerUpRespawn {
+                    id: powerup_id,
+                    kind,
+                    remaining_secs: powerup::RESPAWN_DELAY_SECS,
+                });
             }
             GameEvent::MatchStateChanged { active } => {
                 self.match_active = active;
@@ -327,8 +407,14 @@ impl World {
         }
     }
 
-    /// Advances the deterministic simulation by `dt` seconds.
+    /// Advances the deterministic simulation by `dt` seconds, emitting power-up respawn events.
     pub fn step(&mut self, dt: f32) {
+        self.step_with_spawner(dt, true);
+    }
+
+    /// Advances the simulation by `dt` seconds; only emits `PowerUpSpawned` events when
+    /// `emit_respawns` is `true` (so only the Matchmaster chooses random respawn locations).
+    pub fn step_with_spawner(&mut self, dt: f32, emit_respawns: bool) {
         let map = &self.map;
         let bullets = &mut self.bullets;
         let inputs = &self.inputs;
@@ -366,7 +452,30 @@ impl World {
 
         self.step_bullets(dt);
         self.check_powerup_pickups();
+        self.step_powerup_respawns(dt, emit_respawns);
         self.tick += 1;
+    }
+
+    fn step_powerup_respawns(&mut self, dt: f32, emit_respawns: bool) {
+        let mut ready = Vec::new();
+        self.pending_powerup_respawns.retain_mut(|entry| {
+            entry.remaining_secs = (entry.remaining_secs - dt).max(0.0);
+            if entry.remaining_secs <= 0.0 && emit_respawns {
+                ready.push((entry.id, entry.kind));
+                false
+            } else {
+                true
+            }
+        });
+
+        for (powerup_id, kind) in ready {
+            let position = self.sample_reachable_powerup_pos();
+            self.pending_events.push(GameEvent::PowerUpSpawned {
+                powerup_id,
+                position,
+                kind,
+            });
+        }
     }
 
     /// Builds a [`ServerSnapshot`] merging authoritative tanks and overlap-zone ghosts.
@@ -633,5 +742,68 @@ mod tests {
         }
         assert!(world.tank(victim).unwrap().is_alive());
         assert_eq!(world.tank(victim).unwrap().hp, tank::MAX_HP);
+    }
+
+    #[test]
+    fn powerups_spawn_randomly_at_reachable_spots_and_respawn_after_15s() {
+        let w1 = World::with_powerup_seed(111);
+        let w2 = World::with_powerup_seed(222);
+
+        assert_eq!(w1.powerups.len(), powerup::SPAWN_KINDS.len());
+        for &(pos, _) in w1.powerups.values() {
+            assert!(
+                w1.map.is_tank_reachable(pos),
+                "initial powerup at {pos:?} is not tank-reachable"
+            );
+        }
+
+        let pos1: Vec<Vec2> = w1.powerups.values().map(|(p, _)| *p).collect();
+        let pos2: Vec<Vec2> = w2.powerups.values().map(|(p, _)| *p).collect();
+        assert_ne!(
+            pos1, pos2,
+            "different seeds should randomize powerup spawns"
+        );
+
+        // Simulate picking up powerup #1.
+        let mut world = World::with_powerup_seed(333);
+        let tank_id = world.spawn_tank_at(1, vec2(250.0, 250.0)).id;
+        let kind = world.powerups[&1].1;
+        world.apply_game_event(&GameEvent::PowerUpCollected {
+            powerup_id: 1,
+            tank_id,
+            kind,
+        });
+        assert!(!world.powerups.contains_key(&1));
+        assert!(world.has_pending_powerup_respawns());
+
+        // After 14.5s (435 ticks at 30 Hz), powerup must NOT have respawned yet.
+        let dt = 1.0 / 30.0;
+        for _ in 0..435 {
+            world.step(dt);
+        }
+        assert!(world.take_pending_events().is_empty());
+        assert!(!world.powerups.contains_key(&1));
+
+        // Advancing past 15.0s emits PowerUpSpawned at a tank-reachable location.
+        for _ in 0..20 {
+            world.step(dt);
+        }
+        let spawned = world.take_pending_events();
+        assert_eq!(spawned.len(), 1);
+        match spawned[0] {
+            GameEvent::PowerUpSpawned {
+                powerup_id,
+                position,
+                kind: spawned_kind,
+            } => {
+                assert_eq!(powerup_id, 1);
+                assert_eq!(spawned_kind, kind);
+                assert!(world.map.is_tank_reachable(position));
+                world.apply_game_event(&spawned[0]);
+                assert_eq!(world.powerups.get(&1), Some(&(position, kind)));
+                assert!(!world.has_pending_powerup_respawns());
+            }
+            other => panic!("expected PowerUpSpawned, got {other:?}"),
+        }
     }
 }

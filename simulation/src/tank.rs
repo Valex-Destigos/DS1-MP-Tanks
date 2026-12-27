@@ -285,6 +285,7 @@ mod tests {
         WorldMap {
             walls: Vec::new(),
             rocks: Vec::new(),
+            reachable_spots: Vec::new(),
         }
     }
 

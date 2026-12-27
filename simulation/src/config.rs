@@ -78,22 +78,27 @@ pub mod physics {
     pub const DISTANCE_EPSILON_SQ: f32 = 1e-6;
 }
 
-/// Symmetric arena power-up pad locations and buff durations.
+/// Arena power-up spawning, respawn delay, and buff durations.
 pub mod powerup {
     use super::*;
     use protocol::PowerUpKind;
 
     pub const RADIUS: f32 = 18.0;
     pub const DURATION_SECS: f32 = 6.0;
+    pub const RESPAWN_DELAY_SECS: f32 = 15.0;
+    pub const CLEARANCE_RADIUS: f32 = tank::COLLISION_RADIUS + 8.0;
+    pub const MIN_SPAWN_SEPARATION: f32 = 140.0;
+    pub const REACHABILITY_GRID_STEP: f32 = 20.0;
+    pub const DEFAULT_SEED: u64 = 0x504F_5745_5255_5053;
     pub const SPEED_BOOST_MULTIPLIER: f32 = 1.45;
     pub const RAPID_FIRE_MULTIPLIER: f32 = 0.5;
     pub const REPAIR_AMOUNT: u8 = 50;
 
-    /// Initial symmetric power-up spawns across Sector A and Sector B.
-    pub const INITIAL_PADS: [(u32, Vec2, PowerUpKind); 4] = [
-        (1, Vec2::new(500.0, 700.0), PowerUpKind::SpeedBoost),
-        (2, Vec2::new(1500.0, 700.0), PowerUpKind::SpeedBoost),
-        (3, Vec2::new(1000.0, 320.0), PowerUpKind::Repair),
-        (4, Vec2::new(1000.0, 1080.0), PowerUpKind::RapidFire),
+    /// Active power-up slot IDs and kinds spawned at random tank-reachable locations.
+    pub const SPAWN_KINDS: [(u32, PowerUpKind); 4] = [
+        (1, PowerUpKind::SpeedBoost),
+        (2, PowerUpKind::SpeedBoost),
+        (3, PowerUpKind::Repair),
+        (4, PowerUpKind::RapidFire),
     ];
 }

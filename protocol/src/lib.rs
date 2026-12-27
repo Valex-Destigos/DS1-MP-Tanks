@@ -272,6 +272,7 @@ pub enum ShardMeshMessage {
     TopologyUpdate {
         leader_id: NodeId,
         assignments: Vec<SectorAssignmentInfo>,
+        powerups: Vec<PowerUpSnapshot>,
     },
     TakeoverSector {
         sector: SectorId,
@@ -693,6 +694,11 @@ mod tests {
                     sector: SectorId::SectorA,
                     primary: 1,
                     backup: Some(2),
+                }],
+                powerups: vec![PowerUpSnapshot {
+                    id: 1,
+                    position: Vec2::new(600.0, 500.0),
+                    kind: PowerUpKind::SpeedBoost,
                 }],
             },
             ShardMeshMessage::TakeoverSector {

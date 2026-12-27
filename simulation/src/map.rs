@@ -1,8 +1,9 @@
 //! Symmetric 3-4 player arena layout and static obstacle collision resolution.
 
-use crate::config::arena;
+use crate::config::{arena, powerup, tank};
 use crate::physics::{Rect, resolve_circle_circle, resolve_circle_rect};
 use glam::{Vec2, vec2};
+use std::collections::VecDeque;
 
 /// Circular static obstacle.
 #[derive(Clone, Copy, Debug)]
@@ -11,18 +12,19 @@ pub struct Rock {
     pub radius: f32,
 }
 
-/// Static arena geometry (walls and rocks).
+/// Static arena geometry (walls and rocks) plus precomputed tank-reachable spawn points.
 #[derive(Clone, Debug)]
 pub struct WorldMap {
     pub walls: Vec<Rect>,
     pub rocks: Vec<Rock>,
+    pub reachable_spots: Vec<Vec2>,
 }
 
 impl WorldMap {
     /// Generates the balanced, symmetric 2000x1400 arena with a completely clear
     /// handover overlap zone `x ∈ [HANDOFF_MIN_X, HANDOFF_MAX_X]`.
     #[must_use]
-    pub fn generate(_spawn: Vec2) -> Self {
+    pub fn generate(spawn: Vec2) -> Self {
         let (w, h, t) = (arena::SIZE.x, arena::SIZE.y, arena::BORDER_THICKNESS);
 
         let walls = vec![
@@ -88,7 +90,102 @@ impl WorldMap {
             },
         ];
 
-        Self { walls, rocks }
+        let mut map = Self {
+            walls,
+            rocks,
+            reachable_spots: Vec::new(),
+        };
+        map.reachable_spots = map.compute_reachable_spawn_spots(spawn);
+        map
+    }
+
+    /// Returns precomputed tank-reachable locations suitable for power-up spawning.
+    #[must_use]
+    pub fn reachable_spawn_spots(&self) -> &[Vec2] {
+        &self.reachable_spots
+    }
+
+    /// Returns `true` if `pos` is obstacle-free for a tank and lies near a BFS-reachable cell.
+    #[must_use]
+    pub fn is_tank_reachable(&self, pos: Vec2) -> bool {
+        let min_x = arena::BORDER_THICKNESS + tank::COLLISION_RADIUS;
+        let max_x = arena::SIZE.x - arena::BORDER_THICKNESS - tank::COLLISION_RADIUS;
+        let min_y = arena::BORDER_THICKNESS + tank::COLLISION_RADIUS;
+        let max_y = arena::SIZE.y - arena::BORDER_THICKNESS - tank::COLLISION_RADIUS;
+        if pos.x < min_x || pos.x > max_x || pos.y < min_y || pos.y > max_y {
+            return false;
+        }
+        if self.intersects_circle(pos, tank::COLLISION_RADIUS) {
+            return false;
+        }
+        let max_dist_sq = (powerup::REACHABILITY_GRID_STEP * 0.75).powi(2);
+        self.reachable_spots
+            .iter()
+            .any(|spot| spot.distance_squared(pos) <= max_dist_sq)
+    }
+
+    fn compute_reachable_spawn_spots(&self, origin: Vec2) -> Vec<Vec2> {
+        let step = powerup::REACHABILITY_GRID_STEP;
+        let cols = (arena::SIZE.x / step).floor() as usize;
+        let rows = (arena::SIZE.y / step).floor() as usize;
+        if cols == 0 || rows == 0 {
+            return Vec::new();
+        }
+
+        let cell_center = |col: usize, row: usize| -> Vec2 {
+            vec2((col as f32 + 0.5) * step, (row as f32 + 0.5) * step)
+        };
+        let is_passable = |pos: Vec2, radius: f32| -> bool {
+            let min_x = arena::BORDER_THICKNESS + radius;
+            let max_x = arena::SIZE.x - arena::BORDER_THICKNESS - radius;
+            let min_y = arena::BORDER_THICKNESS + radius;
+            let max_y = arena::SIZE.y - arena::BORDER_THICKNESS - radius;
+            pos.x >= min_x
+                && pos.x <= max_x
+                && pos.y >= min_y
+                && pos.y <= max_y
+                && !self.intersects_circle(pos, radius)
+        };
+
+        let start_col = ((origin.x / step).floor() as usize).min(cols - 1);
+        let start_row = ((origin.y / step).floor() as usize).min(rows - 1);
+        let mut visited = vec![false; cols * rows];
+        let mut queue = VecDeque::new();
+        let idx = |c: usize, r: usize| r * cols + c;
+
+        if is_passable(cell_center(start_col, start_row), tank::COLLISION_RADIUS) {
+            visited[idx(start_col, start_row)] = true;
+            queue.push_back((start_col, start_row));
+        }
+
+        let mut spots = Vec::new();
+        while let Some((col, row)) = queue.pop_front() {
+            let pos = cell_center(col, row);
+            if is_passable(pos, powerup::CLEARANCE_RADIUS) {
+                spots.push(pos);
+            }
+
+            let neighbors = [
+                (col.wrapping_sub(1), row),
+                (col + 1, row),
+                (col, row.wrapping_sub(1)),
+                (col, row + 1),
+            ];
+            for (nc, nr) in neighbors {
+                if nc >= cols || nr >= rows {
+                    continue;
+                }
+                let nidx = idx(nc, nr);
+                if visited[nidx] {
+                    continue;
+                }
+                if is_passable(cell_center(nc, nr), tank::COLLISION_RADIUS) {
+                    visited[nidx] = true;
+                    queue.push_back((nc, nr));
+                }
+            }
+        }
+        spots
     }
 
     /// Returns `true` if a circle at `pos` with `radius` overlaps any wall or rock.
@@ -178,5 +275,24 @@ mod tests {
                 "spawn point {spawn:?} overlaps an obstacle"
             );
         }
+    }
+
+    #[test]
+    fn reachable_powerup_spots_are_non_empty_clear_and_flood_fill_reachable() {
+        let map = WorldMap::generate(arena::SPAWN_POS);
+        let spots = map.reachable_spawn_spots();
+        assert!(!spots.is_empty(), "expected reachable spawn spots");
+        for &pos in spots {
+            assert!(
+                !map.intersects_circle(pos, powerup::CLEARANCE_RADIUS),
+                "spot {pos:?} lacks powerup clearance"
+            );
+            assert!(
+                map.is_tank_reachable(pos),
+                "spot {pos:?} must be tank-reachable"
+            );
+        }
+        // Inside an outer wall must not be considered reachable.
+        assert!(!map.is_tank_reachable(vec2(10.0, 10.0)));
     }
 }

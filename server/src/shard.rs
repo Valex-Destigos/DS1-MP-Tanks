@@ -135,9 +135,16 @@ impl ShardServer {
         let mut peer_keys = HashMap::new();
         peer_keys.insert(info.node_id, identity.verifying_key_bytes());
 
+        let time_seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let key_bytes = identity.verifying_key_bytes();
+        let key_seed = u64::from_le_bytes(key_bytes[..8].try_into().unwrap_or([0u8; 8]));
+        let powerup_seed = time_seed ^ key_seed ^ info.node_id;
+
         Ok(Self {
             socket,
-            world: World::for_node(info.node_id),
+            world: World::for_node_with_seed(info.node_id, powerup_seed),
             clients: ClientRegistry::new(),
             buf: [0u8; net::RECV_BUF_SIZE],
             client_timeout: Duration::from_secs_f32(net::CLIENT_TIMEOUT_SECS),
@@ -525,6 +532,7 @@ impl ShardServer {
         let msg = ShardMeshMessage::TopologyUpdate {
             leader_id,
             assignments: self.membership.assignment_infos(),
+            powerups: self.world.snapshot().powerups,
         };
         self.mesh.broadcast(&msg).await;
     }
@@ -670,9 +678,13 @@ impl ShardServer {
             ShardMeshMessage::TopologyUpdate {
                 leader_id,
                 assignments,
+                powerups,
             } => {
                 self.membership
                     .apply_topology_update(leader_id, &assignments);
+                if self.last_committed_event_seq == 0 && !powerups.is_empty() {
+                    self.world.sync_initial_powerups(&powerups);
+                }
                 if self.health.leader_id() != Some(leader_id) {
                     self.health.set_leader(Some(leader_id), Instant::now());
                 }
@@ -1072,13 +1084,17 @@ impl ShardServer {
             || !self.pending_clients.is_empty()
             || self.world.tanks().next().is_some()
             || self.world.ghost_tanks().next().is_some()
-            || !self.world.bullets.is_empty();
+            || !self.world.bullets.is_empty()
+            || self.world.has_pending_powerup_respawns();
 
         if !has_activity {
             return;
         }
 
-        self.world.step(net::TICK_DT);
+        let can_emit_respawns = self.self_info.read().await.role == NodeRole::Matchmaster
+            || self.membership.leader_id.is_none();
+        self.world
+            .step_with_spawner(net::TICK_DT, can_emit_respawns);
 
         self.propose_pending_events().await;
         self.process_overlap_and_handoffs(now).await;
@@ -1816,5 +1832,86 @@ mod tests {
             time::sleep(Duration::from_millis(15)).await;
         }
         assert_eq!(w2.world.scores.get(&10), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn powerup_initial_sync_and_15s_respawn_converge_across_workers() {
+        let (mut master, info_m) =
+            spawn_test_node_with_role(3, SectorId::SectorB, NodeRole::Matchmaster).await;
+        let (mut w1, info_w1) =
+            spawn_test_node_with_role(1, SectorId::SectorA, NodeRole::Worker).await;
+        let (mut w2, info_w2) =
+            spawn_test_node_with_role(2, SectorId::SectorB, NodeRole::Worker).await;
+
+        w1.mesh.ensure_connected(info_m.clone()).await;
+        w2.mesh.ensure_connected(info_m.clone()).await;
+        w1.mesh.ensure_connected(info_w2.clone()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.mesh.connected_peers().await.len() < 2
+            || w1.mesh.connected_peers().await.len() < 2
+            || w2.mesh.connected_peers().await.len() < 2
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let expected_powerups = master.world.snapshot().powerups;
+        while w1.world.snapshot().powerups != expected_powerups
+            || w2.world.snapshot().powerups != expected_powerups
+        {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut w1).await;
+            drain_mesh(&mut w2).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Collect powerup #1 via sequencer.
+        let kind = master.world.powerups[&1].1;
+        master
+            .sequence_and_broadcast(
+                EventId {
+                    origin_node: info_w1.node_id,
+                    local_seq: 1,
+                },
+                GameEvent::PowerUpCollected {
+                    powerup_id: 1,
+                    tank_id: 10,
+                    kind,
+                },
+                Instant::now(),
+            )
+            .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while w1.world.powerups.contains_key(&1) || w2.world.powerups.contains_key(&1) {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut w1).await;
+            drain_mesh(&mut w2).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(master.world.has_pending_powerup_respawns());
+
+        // Advance Matchmaster past 15s (460 ticks at 30 Hz) -> emits & broadcasts PowerUpSpawned.
+        for _ in 0..460 {
+            master.world.step_with_spawner(net::TICK_DT, true);
+        }
+        master.propose_pending_events().await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !w1.world.powerups.contains_key(&1) || !w2.world.powerups.contains_key(&1) {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut w1).await;
+            drain_mesh(&mut w2).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(w1.world.powerups.get(&1), master.world.powerups.get(&1));
+        assert_eq!(w2.world.powerups.get(&1), master.world.powerups.get(&1));
+        let respawned_pos = w1.world.powerups[&1].0;
+        assert!(w1.world.map.is_tank_reachable(respawned_pos));
     }
 }
