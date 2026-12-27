@@ -14,6 +14,7 @@ pub struct NetworkClient {
     buf: [u8; net::RECV_BUF_SIZE],
     packet_timer: f32,
     pending_shoot: bool,
+    force_send_input: bool,
     player_name: String,
     join_retry_timer: f32,
 }
@@ -43,6 +44,7 @@ impl NetworkClient {
             buf: [0u8; net::RECV_BUF_SIZE],
             packet_timer: 0.0,
             pending_shoot: false,
+            force_send_input: false,
             player_name,
             join_retry_timer: 0.0,
         };
@@ -102,10 +104,14 @@ impl NetworkClient {
     pub fn send_input_if_due(&mut self, dt: f32, mut frame: InputFrame) {
         self.pending_shoot |= frame.shoot;
         self.packet_timer += dt;
-        if self.packet_timer < net::PACKET_INTERVAL {
+        if self.force_send_input {
+            self.force_send_input = false;
+            self.packet_timer = 0.0;
+        } else if self.packet_timer < net::PACKET_INTERVAL {
             return;
+        } else {
+            self.packet_timer -= net::PACKET_INTERVAL;
         }
-        self.packet_timer -= net::PACKET_INTERVAL;
 
         frame.shoot = self.pending_shoot;
         self.pending_shoot = false;
@@ -130,6 +136,9 @@ impl NetworkClient {
                 new_udp_addr,
                 sector,
             } => {
+                if self.server_addr == new_udp_addr && state.current_sector == Some(sector) {
+                    return;
+                }
                 println!(
                     "Redirected tank #{tank_id} to Sector {} at {new_udp_addr}",
                     sector.as_str()
@@ -140,6 +149,7 @@ impl NetworkClient {
                     tank_id,
                     name: self.player_name.clone(),
                 });
+                self.force_send_input = true;
             }
             other => eprintln!("Ignoring unexpected packet from {src}: {other:?}"),
         }

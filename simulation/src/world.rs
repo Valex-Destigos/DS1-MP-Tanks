@@ -301,11 +301,37 @@ impl World {
         }
     }
 
+    /// Inserts a single bridge ghost tank (e.g. immediately after handing off an authoritative tank)
+    /// so neighboring clients never see the tank blink out before the next `GhostSync`.
+    ///
+    /// Tanks already owned authoritatively by this world are skipped.
+    pub fn add_ghost_tank(&mut self, state: &TankTransferState) {
+        if self.tanks.contains_key(&state.id) {
+            return;
+        }
+        self.ghost_tanks.insert(
+            state.id,
+            (Tank::from_transfer_state(state), state.last_input),
+        );
+    }
+
     /// Replaces the mirrored ghost set for a neighbor shard's overlap-zone tanks.
     ///
     /// Tanks already owned authoritatively by this world are skipped to prevent double simulation.
     pub fn sync_ghosts(&mut self, ghosts: &[TankTransferState]) {
-        self.ghost_tanks.clear();
+        self.sync_ghosts_preserving(ghosts, &HashSet::new());
+    }
+
+    /// Replaces the mirrored ghost set while retaining any existing ghost IDs in `preserve_ids`
+    /// that have not yet appeared in `ghosts` (protecting fresh handoff bridge ghosts against
+    /// stale in-flight `GhostSync` messages).
+    pub fn sync_ghosts_preserving(
+        &mut self,
+        ghosts: &[TankTransferState],
+        preserve_ids: &HashSet<u32>,
+    ) {
+        self.ghost_tanks
+            .retain(|id, _| preserve_ids.contains(id) && !self.tanks.contains_key(id));
         for state in ghosts {
             if self.tanks.contains_key(&state.id) {
                 continue;
@@ -899,5 +925,32 @@ mod tests {
         world.step(1.0 / 30.0);
         assert_eq!(world.tank(target_id).unwrap().hp, tank::MAX_HP);
         assert!(world.ghost_bullets()[0].pos.x > 920.0);
+    }
+
+    #[test]
+    fn bridge_ghost_tank_survives_stale_sync_and_updates_when_confirmed() {
+        let mut world = World::new();
+        let tank_id = world.spawn_tank_at(42, vec2(1260.0, 700.0)).id;
+        let bridge = world.export_tank(tank_id).unwrap();
+        assert!(world.tank(tank_id).is_none());
+
+        world.add_ghost_tank(&bridge);
+        assert!(world.ghost_tank(tank_id).is_some());
+
+        // Stale empty sync while tank is protected preserves the bridge ghost.
+        let mut preserve = HashSet::new();
+        preserve.insert(tank_id);
+        world.sync_ghosts_preserving(&[], &preserve);
+        assert_eq!(world.ghost_tank(tank_id).unwrap().pos.x, 1260.0);
+
+        // Once the new owner confirms the tank at an updated position, it replaces cleanly.
+        let mut updated = bridge.clone();
+        updated.pos.x = 1280.0;
+        world.sync_ghosts_preserving(&[updated], &preserve);
+        assert_eq!(world.ghost_tank(tank_id).unwrap().pos.x, 1280.0);
+
+        // Without protection, an empty sync clears the ghost.
+        world.sync_ghosts(&[]);
+        assert!(world.ghost_tank(tank_id).is_none());
     }
 }

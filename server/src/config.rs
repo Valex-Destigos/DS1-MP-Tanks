@@ -18,6 +18,9 @@ pub mod net {
 
     /// Periodically re-send `AssignTank` every N ticks so UDP loss cannot leave a client unassigned.
     pub const ASSIGN_RESEND_TICKS: u64 = 30;
+
+    /// Grace window protecting a freshly handed-off bridge ghost from stale pre-handoff `GhostSync` clears.
+    pub const HANDOFF_BRIDGE_GRACE_MS: u64 = 150;
 }
 
 /// UDP multicast discovery settings.

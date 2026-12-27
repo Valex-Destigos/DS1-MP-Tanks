@@ -19,6 +19,9 @@ pub mod view {
     pub const MAX_INTERP_DURATION: f32 = 0.15;
     /// Maximum time a bullet extrapolates along its velocity between snapshots.
     pub const MAX_BULLET_EXTRAP_SECS: f32 = 0.06;
+    /// Maximum time a tank extrapolates along its velocity while awaiting the first snapshot
+    /// from a new shard right after `RedirectShard`.
+    pub const MAX_TANK_EXTRAP_SECS: f32 = 0.08;
     /// Squared distance threshold above which a tank snaps immediately (e.g. respawn).
     pub const TELEPORT_SNAP_DIST_SQ: f32 = 200.0 * 200.0;
 }

@@ -4,7 +4,7 @@ use crate::config::view;
 use macroquad::prelude::Vec2;
 use protocol::{BulletSnapshot, ImpactSnapshot, PowerUpSnapshot, ServerSnapshot, TankSnapshot};
 use simulation::WorldMap;
-use simulation::config::{arena, bullet, tank};
+use simulation::config::{arena, bullet, powerup, tank};
 use simulation::physics::shortest_angle_diff;
 use std::collections::BTreeMap;
 use std::f32::consts::TAU;
@@ -23,6 +23,7 @@ pub struct RenderTank {
     pub hp: u8,
     prev_pos: Vec2,
     target_pos: Vec2,
+    velocity: Vec2,
     prev_hull_angle: f32,
     target_hull_angle: f32,
     prev_aim_angle: f32,
@@ -44,6 +45,7 @@ impl RenderTank {
             hp: snap.hp,
             prev_pos: snap.position,
             target_pos: snap.position,
+            velocity: Vec2::ZERO,
             prev_hull_angle: snap.rotation,
             target_hull_angle: snap.rotation,
             prev_aim_angle: snap.aim_angle,
@@ -52,7 +54,7 @@ impl RenderTank {
     }
 
     /// Sets a new authoritative target pose while preserving visual continuity.
-    fn apply_target(&mut self, snap: TankSnapshot) {
+    fn apply_target(&mut self, snap: TankSnapshot, segment_dt: f32) {
         self.name = snap.name;
         self.color_index = snap.color_index;
         self.hp = snap.hp;
@@ -62,6 +64,7 @@ impl RenderTank {
             self.pos = snap.position;
             self.prev_pos = snap.position;
             self.target_pos = snap.position;
+            self.velocity = Vec2::ZERO;
             self.hull_angle = snap.rotation;
             self.prev_hull_angle = snap.rotation;
             self.target_hull_angle = snap.rotation;
@@ -70,6 +73,10 @@ impl RenderTank {
             self.target_aim_angle = snap.aim_angle;
             return;
         }
+
+        let dt = segment_dt.max(view::SERVER_TICK_DT);
+        let max_speed = tank::MAX_FORWARD_SPEED * powerup::SPEED_BOOST_MULTIPLIER;
+        self.velocity = ((snap.position - self.target_pos) / dt).clamp_length_max(max_speed);
 
         // Start the next interpolation segment from the currently rendered pose.
         self.prev_pos = self.pos;
@@ -80,9 +87,16 @@ impl RenderTank {
         self.target_aim_angle = snap.aim_angle;
     }
 
-    /// Interpolates rendered pose and tread phases between `prev_*` and `target_*`.
-    fn interpolate(&mut self, alpha: f32) {
-        let next_pos = self.prev_pos.lerp(self.target_pos, alpha);
+    /// Interpolates rendered pose and tread phases between `prev_*` and `target_*`,
+    /// optionally extrapolating slightly past `target_pos` during a shard handoff.
+    fn interpolate(&mut self, alpha: f32, extrap_secs: f32, map: &WorldMap) {
+        let mut next_pos = self.prev_pos.lerp(self.target_pos, alpha);
+        if extrap_secs > 0.0 {
+            let candidate = next_pos + self.velocity * extrap_secs;
+            if !map.intersects_circle(candidate, tank::COLLISION_RADIUS) {
+                next_pos = candidate;
+            }
+        }
         let hull_diff = shortest_angle_diff(self.prev_hull_angle, self.target_hull_angle);
         let next_hull = (self.prev_hull_angle + hull_diff * alpha).rem_euclid(TAU);
         let aim_diff = shortest_angle_diff(self.prev_aim_angle, self.target_aim_angle);
@@ -136,6 +150,7 @@ pub struct ClientState {
     pub current_sector: Option<protocol::SectorId>,
     interp_elapsed: f32,
     interp_duration: f32,
+    extrapolate_until_snap: bool,
 }
 
 impl Default for ClientState {
@@ -159,6 +174,7 @@ impl ClientState {
             current_sector: None,
             interp_elapsed: 0.0,
             interp_duration: view::SERVER_TICK_DT,
+            extrapolate_until_snap: false,
         }
     }
 
@@ -179,16 +195,18 @@ impl ClientState {
             .server_tick
             .map_or(1, |last| snapshot.tick.saturating_sub(last));
         self.server_tick = Some(snapshot.tick);
-        self.interp_elapsed = 0.0;
-        self.interp_duration = (delta_ticks as f32 * view::SERVER_TICK_DT)
+        let segment_dt = (delta_ticks as f32 * view::SERVER_TICK_DT)
             .clamp(view::SERVER_TICK_DT, view::MAX_INTERP_DURATION);
+        self.interp_elapsed = 0.0;
+        self.interp_duration = segment_dt;
+        self.extrapolate_until_snap = false;
 
         let mut next_tanks = BTreeMap::new();
         for snap in snapshot.tanks {
             let id = snap.id;
             let render_tank = match self.tanks.remove(&id) {
                 Some(mut existing) => {
-                    existing.apply_target(snap);
+                    existing.apply_target(snap, segment_dt);
                     existing
                 }
                 None => RenderTank::from_snapshot(snap),
@@ -210,9 +228,15 @@ impl ClientState {
     pub fn interpolate(&mut self, dt: f32) {
         self.interp_elapsed += dt;
         let alpha = (self.interp_elapsed / self.interp_duration).clamp(0.0, 1.0);
+        let extrap_secs = if self.extrapolate_until_snap {
+            (self.interp_elapsed - self.interp_duration).clamp(0.0, view::MAX_TANK_EXTRAP_SECS)
+        } else {
+            0.0
+        };
 
+        let map = &self.map;
         for tank in self.tanks.values_mut() {
-            tank.interpolate(alpha);
+            tank.interpolate(alpha, extrap_secs, map);
         }
 
         let bullet_t = self.interp_elapsed.min(view::MAX_BULLET_EXTRAP_SECS);
@@ -228,12 +252,12 @@ impl ClientState {
         }
     }
 
-    /// Resets per-shard tick state when redirected to a new shard worker.
+    /// Resets per-shard tick state when redirected to a new shard worker without rewinding
+    /// the active interpolation segment.
     pub fn on_shard_redirect(&mut self, sector: protocol::SectorId) {
         self.server_tick = None;
-        self.interp_elapsed = 0.0;
-        self.interp_duration = view::SERVER_TICK_DT;
         self.current_sector = Some(sector);
+        self.extrapolate_until_snap = true;
     }
 
     /// Updates purely cosmetic turret aiming for the local player's tank.
@@ -406,5 +430,55 @@ mod tests {
         state.interpolate(1.0);
         let expected_max = 200.0 + 750.0 * view::MAX_BULLET_EXTRAP_SECS;
         assert!((state.bullets[0].pos.x - expected_max).abs() < 1e-3);
+    }
+
+    #[test]
+    fn shard_redirect_does_not_rewind_and_extrapolates_smoothly() {
+        let mut state = ClientState::new();
+        state.assign_local_tank(1, protocol::SectorId::SectorA);
+
+        state.apply_snapshot(snapshot_with_tank(
+            10,
+            Vec2::new(1200.0, 700.0),
+            0.0,
+            0.0,
+            Vec::new(),
+        ));
+        state.apply_snapshot(snapshot_with_tank(
+            11,
+            Vec2::new(1208.0, 700.0),
+            0.0,
+            0.0,
+            Vec::new(),
+        ));
+
+        state.interpolate(view::SERVER_TICK_DT * 0.6);
+        let before_redirect_x = state.local_tank().unwrap().pos.x;
+        assert!(before_redirect_x > 1204.0);
+
+        // Redirect must not rewind interpolation back to prev_pos.
+        state.on_shard_redirect(protocol::SectorId::SectorB);
+        state.interpolate(view::SERVER_TICK_DT * 0.1);
+        let after_redirect_x = state.local_tank().unwrap().pos.x;
+        assert!(after_redirect_x >= before_redirect_x);
+
+        // Waiting past segment end extrapolates forward (bounded by MAX_TANK_EXTRAP_SECS).
+        state.interpolate(view::SERVER_TICK_DT * 0.6);
+        let extrap_x = state.local_tank().unwrap().pos.x;
+        assert!(extrap_x > 1208.0);
+        state.interpolate(1.0);
+        let clamped_x = state.local_tank().unwrap().pos.x;
+        assert!(clamped_x <= 1208.0 + 240.0 * view::MAX_TANK_EXTRAP_SECS + 1e-2);
+
+        // Lower tick number from Sector B is accepted once redirected.
+        state.apply_snapshot(snapshot_with_tank(
+            1,
+            Vec2::new(1214.0, 700.0),
+            0.0,
+            0.0,
+            Vec::new(),
+        ));
+        assert_eq!(state.server_tick, Some(1));
+        assert!(!state.extrapolate_until_snap);
     }
 }

@@ -61,6 +61,10 @@ pub struct ShardServer {
     pending_clients: HashMap<u32, SocketAddr>,
     /// Recently redirected clients so retransmitted UDP frames still receive `RedirectShard`.
     recent_redirects: HashMap<SocketAddr, RedirectRecord>,
+    /// Recently handed-off tank IDs protected as bridge ghosts until expiry or neighbor sync.
+    bridge_ghosts: HashMap<u32, Instant>,
+    /// Buffered `ResumeTank` packets arriving before the matching TCP `HandoffTransfer`.
+    early_resumes: HashMap<u32, (SocketAddr, String, Instant)>,
     /// Tracks whether we sent a non-empty ghost sync last tick so empty clears are sent once.
     had_ghosts_in_overlap: HashSet<SectorId>,
     /// Cluster membership table, primary/backup assignments, and known leader.
@@ -156,6 +160,8 @@ impl ShardServer {
             tank_sectors: HashMap::new(),
             pending_clients: HashMap::new(),
             recent_redirects: HashMap::new(),
+            bridge_ghosts: HashMap::new(),
+            early_resumes: HashMap::new(),
             had_ghosts_in_overlap: HashSet::new(),
             membership,
             health,
@@ -295,13 +301,16 @@ impl ShardServer {
     }
 
     async fn handle_resume_tank(&mut self, addr: SocketAddr, tank_id: u32, name: String) {
+        let now = Instant::now();
         if self.world.tank(tank_id).is_none() {
+            // Buffer early UDP ResumeTank packets that beat the TCP HandoffTransfer.
+            self.early_resumes.insert(tank_id, (addr, name, now));
             return;
         }
-        let now = Instant::now();
         self.pending_clients.remove(&tank_id);
+        self.early_resumes.remove(&tank_id);
         self.recent_redirects.remove(&addr);
-        self.clients.insert_transferred(addr, tank_id, now);
+        self.clients.ensure_transferred(addr, tank_id, now);
         if !name.is_empty() {
             self.world.set_tank_name(tank_id, &name);
         }
@@ -313,6 +322,8 @@ impl ShardServer {
             .unwrap_or(primary_sector);
         self.send_packet(&Packet::AssignTank { tank_id, sector }, addr)
             .await;
+        let snapshot = Packet::ServerSnap(self.world.snapshot());
+        self.send_packet(&snapshot, addr).await;
     }
 
     async fn handle_input(&mut self, addr: SocketAddr, frame: InputFrame) {
@@ -356,6 +367,9 @@ impl ShardServer {
     async fn reply_if_recently_redirected(&mut self, addr: SocketAddr) -> bool {
         let now = Instant::now();
         self.recent_redirects.retain(|_, r| r.expires_at > now);
+        self.bridge_ghosts.retain(|_, exp| *exp > now);
+        self.early_resumes
+            .retain(|_, (_, _, at)| now.duration_since(*at) <= self.client_timeout);
         if let Some(rec) = self.recent_redirects.get(&addr) {
             let redirect = Packet::RedirectShard {
                 tank_id: rec.tank_id,
@@ -643,7 +657,13 @@ impl ShardServer {
                 ghost_bullets,
             } => {
                 if !self.owned_sectors.contains(&source_sector) {
-                    self.world.sync_ghosts(&ghosts);
+                    let now = Instant::now();
+                    self.bridge_ghosts.retain(|_, exp| *exp > now);
+                    for g in &ghosts {
+                        self.bridge_ghosts.remove(&g.id);
+                    }
+                    let preserve: HashSet<u32> = self.bridge_ghosts.keys().copied().collect();
+                    self.world.sync_ghosts_preserving(&ghosts, &preserve);
                     self.world.sync_ghost_bullets(&ghost_bullets);
                 }
             }
@@ -652,11 +672,49 @@ impl ShardServer {
                 client_udp_addr,
                 target_sector,
             } => {
+                let now = Instant::now();
                 let tank_id = tank.id;
                 self.world.import_tank(&tank);
                 self.tank_sectors.insert(tank_id, target_sector);
-                self.pending_clients.insert(tank_id, client_udp_addr);
-                self.recent_redirects.remove(&client_udp_addr);
+                self.pending_clients.remove(&tank_id);
+                self.bridge_ghosts.remove(&tank_id);
+
+                let (resolved_addr, early_name) = match self.early_resumes.remove(&tank_id) {
+                    Some((addr, name, _)) => (addr, Some(name)),
+                    None => (client_udp_addr, None),
+                };
+                if let Some(name) = early_name
+                    && !name.is_empty()
+                {
+                    self.world.set_tank_name(tank_id, &name);
+                }
+
+                self.clients.ensure_transferred(resolved_addr, tank_id, now);
+                self.recent_redirects.remove(&resolved_addr);
+
+                self.send_packet(
+                    &Packet::AssignTank {
+                        tank_id,
+                        sector: target_sector,
+                    },
+                    resolved_addr,
+                )
+                .await;
+                let snapshot = Packet::ServerSnap(self.world.snapshot());
+                self.send_packet(&snapshot, resolved_addr).await;
+
+                // Immediately push updated ghosts back to the previous owner to confirm its bridge ghost.
+                let ghosts = self.world.tanks_in_overlap_zone(target_sector);
+                let ghost_bullets = self.world.bullets_in_overlap_zone();
+                if !ghosts.is_empty() || !ghost_bullets.is_empty() {
+                    self.had_ghosts_in_overlap.insert(target_sector);
+                }
+                let sync = ShardMeshMessage::GhostSync {
+                    source_sector: target_sector,
+                    ghosts,
+                    ghost_bullets,
+                };
+                let _ = self.mesh.send_to_node(from, sync).await;
 
                 let my_udp = self.self_info.read().await.udp_addr;
                 let ack = ShardMeshMessage::HandoffAck {
@@ -1094,6 +1152,9 @@ impl ShardServer {
     async fn step_and_broadcast(&mut self) {
         let now = Instant::now();
         self.recent_redirects.retain(|_, r| r.expires_at > now);
+        self.bridge_ghosts.retain(|_, exp| *exp > now);
+        self.early_resumes
+            .retain(|_, (_, _, at)| now.duration_since(*at) <= self.client_timeout);
 
         for (addr, tank_id) in self.clients.prune_timed_out(now, self.client_timeout) {
             println!("Client {addr} (tank #{tank_id}) timed out");
@@ -1234,6 +1295,15 @@ impl ShardServer {
         };
         self.tank_sectors.remove(&tank_id);
 
+        // Keep a bridge ghost immediately so local clients never see the tank vanish mid-handoff.
+        if sector::is_in_tank_ghost_zone(tank.pos.x) {
+            self.world.add_ghost_tank(&tank);
+            self.bridge_ghosts.insert(
+                tank_id,
+                now + Duration::from_millis(net::HANDOFF_BRIDGE_GRACE_MS),
+            );
+        }
+
         let transfer = ShardMeshMessage::HandoffTransfer {
             tank,
             client_udp_addr: client_addr,
@@ -1368,8 +1438,9 @@ mod tests {
             simulation::config::arena::HANDOFF_MAX_X + 10.0;
         srv_a.process_overlap_and_handoffs(Instant::now()).await;
 
-        // A deletes authoritative tank and sends RedirectShard to client.
+        // A deletes authoritative tank, keeps a bridge ghost, and sends RedirectShard to client.
         assert!(srv_a.world.tank(tank_id).is_none());
+        assert!(srv_a.world.ghost_tank(tank_id).is_some());
         let mut buf = [0u8; 512];
         let (len, _) = time::timeout(Duration::from_secs(1), client_sock.recv_from(&mut buf))
             .await
@@ -1403,11 +1474,110 @@ mod tests {
             simulation::config::arena::HANDOFF_MIN_X - 10.0;
         srv_b.process_overlap_and_handoffs(Instant::now()).await;
         assert!(srv_b.world.tank(tank_id).is_none());
+        assert!(srv_b.world.ghost_tank(tank_id).is_some());
         wait_for(&mut srv_a, |s| {
             s.world.tank(tank_id).is_some() && s.world.ghost_tank(tank_id).is_none()
         })
         .await;
         assert_eq!(srv_a.tank_sectors.get(&tank_id), Some(&SectorId::SectorA));
+    }
+
+    #[tokio::test]
+    async fn handoff_early_resume_and_bridge_ghost_survive_race() {
+        let (mut srv_a, _info_a) = spawn_test_node(1, SectorId::SectorA).await;
+        let (mut srv_b, info_b) = spawn_test_node(2, SectorId::SectorB).await;
+
+        srv_a.mesh.ensure_connected(info_b.clone()).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while srv_a.mesh.connected_peers().await.is_empty()
+            || srv_b.mesh.connected_peers().await.is_empty()
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        drain_mesh(&mut srv_a).await;
+        drain_mesh(&mut srv_b).await;
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+
+        // Client's UDP ResumeTank reaches B BEFORE TCP HandoffTransfer arrives.
+        let tank_id = 303;
+        srv_b
+            .handle_resume_tank(client_addr, tank_id, "Speedy".to_owned())
+            .await;
+        assert!(srv_b.early_resumes.contains_key(&tank_id));
+
+        // A hands off tank #303 across HANDOFF_MAX_X and keeps a bridge ghost.
+        srv_a.world.spawn_tank_at(
+            tank_id,
+            Vec2::new(simulation::config::arena::HANDOFF_MAX_X + 15.0, 700.0),
+        );
+        srv_a.tank_sectors.insert(tank_id, SectorId::SectorA);
+        srv_a
+            .clients
+            .insert_transferred(client_addr, tank_id, Instant::now());
+        srv_a.process_overlap_and_handoffs(Instant::now()).await;
+        assert!(srv_a.world.ghost_tank(tank_id).is_some());
+
+        // Stale empty GhostSync arriving on A before B confirms must NOT erase the bridge ghost.
+        srv_a
+            .handle_mesh_message(
+                info_b.node_id,
+                ShardMeshMessage::GhostSync {
+                    source_sector: SectorId::SectorB,
+                    ghosts: Vec::new(),
+                    ghost_bullets: Vec::new(),
+                },
+            )
+            .await;
+        assert!(srv_a.world.ghost_tank(tank_id).is_some());
+
+        // Once B processes HandoffTransfer, it binds the early ResumeTank immediately and pushes
+        // AssignTank + an immediate ServerSnapshot to the client without waiting for a tick.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while srv_b.world.tank(tank_id).is_none() {
+            drain_mesh(&mut srv_b).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(srv_b.early_resumes.is_empty());
+        assert_eq!(srv_b.world.tank(tank_id).unwrap().name, "Speedy");
+        assert_eq!(srv_b.clients.addr_for_tank(tank_id), Some(client_addr));
+
+        // Client receives AssignTank + immediate ServerSnap (plus RedirectShard from A).
+        let mut saw_assign = false;
+        let mut saw_snap = false;
+        let mut buf = [0u8; net::RECV_BUF_SIZE];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !saw_assign || !saw_snap {
+            let (len, src) = time::timeout_at(deadline, client_sock.recv_from(&mut buf))
+                .await
+                .expect("timed out waiting for immediate assign + snapshot")
+                .unwrap();
+            let pkt = protocol::deserialize_packet(&buf[..len]).unwrap();
+            if src == info_b.udp_addr {
+                match pkt {
+                    Packet::AssignTank {
+                        tank_id: id,
+                        sector,
+                    } if id == tank_id && sector == SectorId::SectorB => saw_assign = true,
+                    Packet::ServerSnap(snap) if snap.tanks.iter().any(|t| t.id == tank_id) => {
+                        saw_snap = true
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // B's immediate GhostSync clears bridge protection and confirms the ghost on A.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while srv_a.bridge_ghosts.contains_key(&tank_id) {
+            drain_mesh(&mut srv_a).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(srv_a.world.ghost_tank(tank_id).is_some());
     }
 
     async fn spawn_test_node_with_role(

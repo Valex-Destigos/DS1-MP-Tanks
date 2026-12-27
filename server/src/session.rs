@@ -115,6 +115,17 @@ impl ClientRegistry {
         self.sessions.insert(addr, ClientSession::new(tank_id, now));
     }
 
+    /// Ensures `addr` is bound to `tank_id` without resetting `last_seq` if already registered.
+    pub fn ensure_transferred(&mut self, addr: SocketAddr, tank_id: u32, now: Instant) {
+        if let Some(session) = self.sessions.get_mut(&addr)
+            && session.tank_id == tank_id
+        {
+            session.touch(now);
+            return;
+        }
+        self.sessions.insert(addr, ClientSession::new(tank_id, now));
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (SocketAddr, &ClientSession)> {
         self.sessions.iter().map(|(&addr, s)| (addr, s))
     }
