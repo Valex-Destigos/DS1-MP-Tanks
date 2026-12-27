@@ -13,9 +13,9 @@ use matchmaster::{
     EventHoldbackQueue, HeartbeatTracker, NodeIdentity, TotalOrderSequencer,
 };
 use protocol::{
-    ByzantineFaultKind, ByzantineProof, ClusterNodeInfo, EventId, GameEvent, InputFrame, NodeId,
-    NodeRole, Packet, PeerReceiptCrossCheck, SectorCheckpoint, SectorId, SequencedEvent,
-    ShardMeshMessage, SignedEventReceipt, TankTransferState,
+    ByzantineFaultKind, ByzantineProof, ClusterNodeInfo, DebugShardSnapshot, EventId, GameEvent,
+    InputFrame, NodeId, NodeRole, Packet, PeerReceiptCrossCheck, SectorCheckpoint, SectorId,
+    SequencedEvent, ShardMeshMessage, SignedEventReceipt, TankTransferState,
 };
 use simulation::{World, sector};
 use std::collections::{HashMap, HashSet};
@@ -65,6 +65,8 @@ pub struct ShardServer {
     bridge_ghosts: HashMap<u32, Instant>,
     /// Buffered `ResumeTank` packets arriving before the matching TCP `HandoffTransfer`.
     early_resumes: HashMap<u32, (SocketAddr, String, Instant)>,
+    /// Passive read-only `debug` visualizer subscribers receiving full shard telemetry snapshots.
+    debug_subscribers: HashMap<SocketAddr, Instant>,
     /// Tracks whether we sent a non-empty ghost sync last tick so empty clears are sent once.
     had_ghosts_in_overlap: HashSet<SectorId>,
     /// Cluster membership table, primary/backup assignments, and known leader.
@@ -162,6 +164,7 @@ impl ShardServer {
             recent_redirects: HashMap::new(),
             bridge_ghosts: HashMap::new(),
             early_resumes: HashMap::new(),
+            debug_subscribers: HashMap::new(),
             had_ghosts_in_overlap: HashSet::new(),
             membership,
             health,
@@ -267,7 +270,59 @@ impl ShardServer {
             Packet::ResumeTank { tank_id, name } => {
                 self.handle_resume_tank(addr, tank_id, name).await
             }
+            Packet::DebugSubscribe => self.handle_debug_subscribe(addr).await,
             other => eprintln!("Ignoring unexpected packet from {addr}: {other:?}"),
+        }
+    }
+
+    async fn handle_debug_subscribe(&mut self, addr: SocketAddr) {
+        self.debug_subscribers.insert(addr, Instant::now());
+        let snap = Packet::DebugShardSnap(Box::new(self.build_debug_snapshot().await));
+        self.send_packet(&snap, addr).await;
+    }
+
+    async fn build_debug_snapshot(&self) -> DebugShardSnapshot {
+        let info = self.self_info.read().await.clone();
+        let mut owned_sectors: Vec<SectorId> = self.owned_sectors.iter().copied().collect();
+        owned_sectors.sort();
+        let mut connected_peer_ids: Vec<NodeId> = self
+            .mesh
+            .connected_peers()
+            .await
+            .into_iter()
+            .map(|p| p.node_id)
+            .collect();
+        connected_peer_ids.sort_unstable();
+        let mut excluded_byzantine_leaders: Vec<NodeId> =
+            self.excluded_leaders.iter().copied().collect();
+        excluded_byzantine_leaders.sort_unstable();
+
+        let snap = self.world.snapshot();
+        DebugShardSnapshot {
+            node_id: info.node_id,
+            role: info.role,
+            owned_sectors,
+            leader_id: self.membership.leader_id,
+            assignments: self.membership.assignment_infos(),
+            tick: self.world.tick,
+            last_committed_event_seq: self.last_committed_event_seq,
+            udp_addr: info.udp_addr,
+            tcp_addr: info.tcp_addr,
+            connected_client_count: self.clients.iter().count() as u32,
+            connected_peer_ids,
+            excluded_byzantine_leaders,
+            authoritative_tanks: self.world.tanks().map(|t| t.to_snapshot()).collect(),
+            ghost_tanks: self.world.ghost_tanks().map(|t| t.to_snapshot()).collect(),
+            authoritative_bullets: self.world.bullets.iter().map(|b| b.to_snapshot()).collect(),
+            ghost_bullets: self
+                .world
+                .ghost_bullets()
+                .iter()
+                .map(|b| b.to_snapshot())
+                .collect(),
+            impacts: snap.impacts,
+            powerups: snap.powerups,
+            scores: snap.scores,
         }
     }
 
@@ -1204,6 +1259,8 @@ impl ShardServer {
         self.bridge_ghosts.retain(|_, exp| *exp > now);
         self.early_resumes
             .retain(|_, (_, _, at)| now.duration_since(*at) <= self.client_timeout);
+        self.debug_subscribers
+            .retain(|_, last_seen| now.duration_since(*last_seen) <= self.client_timeout);
 
         for (addr, tank_id) in self.clients.prune_timed_out(now, self.client_timeout) {
             println!("Client {addr} (tank #{tank_id}) timed out");
@@ -1219,20 +1276,28 @@ impl ShardServer {
             || !self.world.ghost_bullets().is_empty()
             || self.world.has_pending_powerup_respawns();
 
-        if !has_activity {
-            return;
+        if has_activity {
+            let can_emit_respawns = self.self_info.read().await.role == NodeRole::Matchmaster
+                || self.membership.leader_id.is_none();
+            self.world
+                .step_with_spawner(net::TICK_DT, can_emit_respawns);
+
+            self.propose_pending_events().await;
+            self.forward_crossing_bullets().await;
+            self.process_overlap_and_handoffs(now).await;
         }
 
-        let can_emit_respawns = self.self_info.read().await.role == NodeRole::Matchmaster
-            || self.membership.leader_id.is_none();
-        self.world
-            .step_with_spawner(net::TICK_DT, can_emit_respawns);
+        if !self.debug_subscribers.is_empty() {
+            let debug_pkt = Packet::DebugShardSnap(Box::new(self.build_debug_snapshot().await));
+            if let Ok(bytes) = protocol::serialize_packet(&debug_pkt) {
+                let subs: Vec<SocketAddr> = self.debug_subscribers.keys().copied().collect();
+                for addr in subs {
+                    let _ = self.socket.send_to(&bytes, addr).await;
+                }
+            }
+        }
 
-        self.propose_pending_events().await;
-        self.forward_crossing_bullets().await;
-        self.process_overlap_and_handoffs(now).await;
-
-        if self.clients.is_empty() {
+        if !has_activity || self.clients.is_empty() {
             return;
         }
 
@@ -2425,5 +2490,44 @@ mod tests {
                 sector: SectorId::SectorA,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn debug_subscriber_receives_telemetry_without_spawning_tank_and_times_out() {
+        let (mut srv, _info) =
+            spawn_test_node_with_role(7, SectorId::SectorA, NodeRole::Matchmaster).await;
+        srv.client_timeout = Duration::from_millis(80);
+        srv.world.spawn_tank_at(10, Vec2::new(300.0, 400.0));
+
+        let observer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let observer_addr = observer_sock.local_addr().unwrap();
+
+        srv.handle_debug_subscribe(observer_addr).await;
+
+        // Passive subscription must NEVER spawn a tank or register a gameplay client.
+        assert_eq!(srv.world.tanks().count(), 1);
+        assert!(srv.clients.is_empty());
+        assert!(srv.debug_subscribers.contains_key(&observer_addr));
+
+        let mut buf = [0u8; net::RECV_BUF_SIZE];
+        let (len, _) = time::timeout(Duration::from_secs(1), observer_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        match protocol::deserialize_packet(&buf[..len]).unwrap() {
+            Packet::DebugShardSnap(snap) => {
+                assert_eq!(snap.node_id, 7);
+                assert_eq!(snap.role, NodeRole::Matchmaster);
+                assert_eq!(snap.owned_sectors, vec![SectorId::SectorA]);
+                assert_eq!(snap.authoritative_tanks.len(), 1);
+                assert_eq!(snap.connected_client_count, 0);
+            }
+            other => panic!("expected DebugShardSnap, got {other:?}"),
+        }
+
+        // After client_timeout elapses without renewal, subscriber is pruned cleanly.
+        time::sleep(Duration::from_millis(100)).await;
+        srv.step_and_broadcast().await;
+        assert!(!srv.debug_subscribers.contains_key(&observer_addr));
     }
 }

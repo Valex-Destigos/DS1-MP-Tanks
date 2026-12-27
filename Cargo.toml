@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["protocol", "simulation", "matchmaster", "server", "client"]
+members = ["protocol", "simulation", "matchmaster", "server", "client", "debug"]
 
 [workspace.dependencies]
 glam = { version = "0.27", features = ["serde"] }
