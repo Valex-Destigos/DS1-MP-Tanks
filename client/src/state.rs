@@ -2,10 +2,13 @@
 
 use crate::config::view;
 use macroquad::prelude::Vec2;
-use protocol::{BulletSnapshot, ImpactSnapshot, PowerUpSnapshot, ServerSnapshot, TankSnapshot};
+use protocol::{
+    BulletSnapshot, ImpactSnapshot, PowerUpSnapshot, Region, ServerSnapshot, TankSnapshot,
+};
 use simulation::WorldMap;
 use simulation::config::{arena, bullet, powerup, tank};
 use simulation::physics::shortest_angle_diff;
+use simulation::sector;
 use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 
@@ -148,6 +151,8 @@ pub struct ClientState {
     pub local_tank_id: Option<u32>,
     pub server_tick: Option<u64>,
     pub current_region: Option<protocol::RegionId>,
+    pub regions: Vec<Region>,
+    pub topology_epoch: u64,
     interp_elapsed: f32,
     interp_duration: f32,
     extrapolate_until_snap: bool,
@@ -172,6 +177,8 @@ impl ClientState {
             local_tank_id: None,
             server_tick: None,
             current_region: None,
+            regions: sector::default_two_regions().to_vec(),
+            topology_epoch: 0,
             interp_elapsed: 0.0,
             interp_duration: view::SERVER_TICK_DT,
             extrapolate_until_snap: false,
@@ -182,6 +189,15 @@ impl ClientState {
     pub fn assign_local_tank(&mut self, id: u32, region_id: protocol::RegionId) {
         self.local_tank_id = Some(id);
         self.current_region = Some(region_id);
+    }
+
+    /// Updates the client's dynamic N-region layout when a newer or equal epoch arrives.
+    pub fn apply_region_layout(&mut self, epoch: u64, regions: Vec<Region>) {
+        if regions.is_empty() || (epoch < self.topology_epoch && epoch != 0) {
+            return;
+        }
+        self.topology_epoch = epoch;
+        self.regions = regions;
     }
 
     /// Reconciles the local mirror against an authoritative server snapshot.
@@ -480,5 +496,25 @@ mod tests {
         ));
         assert_eq!(state.server_tick, Some(1));
         assert!(!state.extrapolate_until_snap);
+    }
+
+    #[test]
+    fn region_layout_updates_monotonically_and_ignores_stale_epochs() {
+        let mut state = ClientState::new();
+        assert_eq!(state.regions.len(), 2);
+
+        let three_regions = vec![
+            Region::new(1, protocol::Rect::new(0.0, 0.0, 1000.0, 1400.0)),
+            Region::new(2, protocol::Rect::new(1000.0, 0.0, 1000.0, 700.0)),
+            Region::new(3, protocol::Rect::new(1000.0, 700.0, 1000.0, 700.0)),
+        ];
+        state.apply_region_layout(2, three_regions.clone());
+        assert_eq!(state.topology_epoch, 2);
+        assert_eq!(state.regions, three_regions);
+
+        // Older epoch must be ignored.
+        state.apply_region_layout(1, sector::default_two_regions().to_vec());
+        assert_eq!(state.topology_epoch, 2);
+        assert_eq!(state.regions.len(), 3);
     }
 }

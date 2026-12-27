@@ -3,7 +3,7 @@
 use crate::config::{palette, view};
 use crate::state::DebugClusterState;
 use macroquad::prelude::*;
-use protocol::{DEFAULT_REGION_A, DEFAULT_REGION_B, NodeId, NodeRole, PowerUpKind, TankSnapshot};
+use protocol::{NodeId, NodeRole, PowerUpKind, TankSnapshot};
 use simulation::config::{arena, bullet, powerup, tank};
 use std::time::Instant;
 
@@ -87,103 +87,105 @@ fn draw_grid() {
 }
 
 fn draw_zones(state: &DebugClusterState, now: Instant) {
-    let top = arena::BORDER_THICKNESS;
-    let bottom = arena::SIZE.y - arena::BORDER_THICKNESS;
-    let height = bottom - top;
+    let left_wall = arena::BORDER_THICKNESS;
+    let right_wall = arena::SIZE.x - arena::BORDER_THICKNESS;
+    let top_wall = arena::BORDER_THICKNESS;
+    let bottom_wall = arena::SIZE.y - arena::BORDER_THICKNESS;
+    let half = arena::HANDOFF_HALF_WIDTH;
+    const EDGE_EPS: f32 = 1.0;
 
-    // Sector tints
-    draw_rectangle(
-        arena::BORDER_THICKNESS,
-        top,
-        arena::SECTOR_SPLIT_X - arena::BORDER_THICKNESS,
-        height,
-        palette::SECTOR_A_TINT,
-    );
-    draw_rectangle(
-        arena::SECTOR_SPLIT_X,
-        top,
-        arena::SIZE.x - arena::BORDER_THICKNESS - arena::SECTOR_SPLIT_X,
-        height,
-        palette::SECTOR_B_TINT,
-    );
+    let regions = state.online_regions(now);
 
-    // Inner handoff hysteresis band Z
-    draw_rectangle(
-        arena::HANDOFF_MIN_X,
-        top,
-        arena::HANDOFF_MAX_X - arena::HANDOFF_MIN_X,
-        height,
-        palette::HANDOFF_FILL,
-    );
+    // 1. Dynamic per-region translucent tint & label for any N-region 2D tiling.
+    for &(owner_id, region) in &regions {
+        let b = region.bounds;
+        let rx0 = b.min_x().max(left_wall);
+        let ry0 = b.min_y().max(top_wall);
+        let rx1 = b.max_x().min(right_wall);
+        let ry1 = b.max_y().min(bottom_wall);
+        let accent = palette::shard_accent(owner_id);
+        let tint = Color::new(accent.r, accent.g, accent.b, 0.10);
+        draw_rectangle(rx0, ry0, (rx1 - rx0).max(0.0), (ry1 - ry0).max(0.0), tint);
+    }
 
-    draw_dashed_v(
-        arena::HANDOFF_MIN_X,
-        top,
-        bottom,
-        20.0,
-        14.0,
-        3.0,
-        palette::HANDOFF_LINE,
-    );
-    draw_dashed_v(
-        arena::HANDOFF_MAX_X,
-        top,
-        bottom,
-        20.0,
-        14.0,
-        3.0,
-        palette::HANDOFF_LINE,
-    );
-    draw_dashed_v(
-        arena::SECTOR_SPLIT_X,
-        top,
-        bottom,
-        26.0,
-        14.0,
-        3.0,
-        palette::SPLIT_LINE,
-    );
-
-    // Outer bullet ghost & tank-padded ghost lines (clamped within arena interior)
-    for (x, color) in [
-        (arena::GHOST_MIN_X, palette::BULLET_GHOST_LINE),
-        (arena::GHOST_MAX_X, palette::BULLET_GHOST_LINE),
-        (arena::TANK_GHOST_MIN_X, palette::TANK_GHOST_LINE),
-        (arena::TANK_GHOST_MAX_X, palette::TANK_GHOST_LINE),
-    ] {
-        if x > arena::BORDER_THICKNESS && x < arena::SIZE.x - arena::BORDER_THICKNESS {
-            draw_dashed_v(x, top, bottom, 10.0, 12.0, 2.0, color);
+    // 2. Interior crossover bands along every shared vertical and horizontal region boundary.
+    for &(_, region) in &regions {
+        let b = region.bounds;
+        if b.max_x() < arena::SIZE.x - EDGE_EPS {
+            let split_x = b.max_x();
+            let y0 = b.min_y().max(top_wall);
+            let y1 = b.max_y().min(bottom_wall);
+            let bx0 = (split_x - half).max(left_wall);
+            let bx1 = (split_x + half).min(right_wall);
+            draw_rectangle(
+                bx0,
+                y0,
+                (bx1 - bx0).max(0.0),
+                (y1 - y0).max(0.0),
+                palette::HANDOFF_FILL,
+            );
+            draw_dashed_v(bx0, y0, y1, 20.0, 14.0, 3.0, palette::HANDOFF_LINE);
+            draw_dashed_v(bx1, y0, y1, 20.0, 14.0, 3.0, palette::HANDOFF_LINE);
+            draw_dashed_v(split_x, y0, y1, 26.0, 14.0, 3.5, palette::SPLIT_LINE);
+        }
+        if b.max_y() < arena::SIZE.y - EDGE_EPS {
+            let split_y = b.max_y();
+            let x0 = b.min_x().max(left_wall);
+            let x1 = b.max_x().min(right_wall);
+            let by0 = (split_y - half).max(top_wall);
+            let by1 = (split_y + half).min(bottom_wall);
+            draw_rectangle(
+                x0,
+                by0,
+                (x1 - x0).max(0.0),
+                (by1 - by0).max(0.0),
+                palette::HANDOFF_FILL,
+            );
+            draw_dashed_h(by0, x0, x1, 20.0, 14.0, 3.0, palette::HANDOFF_LINE);
+            draw_dashed_h(by1, x0, x1, 20.0, 14.0, 3.0, palette::HANDOFF_LINE);
+            draw_dashed_h(split_y, x0, x1, 26.0, 14.0, 3.5, palette::SPLIT_LINE);
         }
     }
 
-    let owner_a = state
-        .online_owner_of(DEFAULT_REGION_A, now)
-        .map_or_else(|| "UNASSIGNED".to_owned(), |id| format!("Node #{id}"));
-    let owner_b = state
-        .online_owner_of(DEFAULT_REGION_B, now)
-        .map_or_else(|| "UNASSIGNED".to_owned(), |id| format!("Node #{id}"));
+    // 3. Outer ghost-visibility outline for focused node (or all regions when <= 2 regions).
+    let ghost_margin = arena::HANDOFF_HALF_WIDTH + arena::GHOST_VISIBILITY_MARGIN;
+    for &(owner_id, region) in &regions {
+        let draw_ghost_box = state
+            .options
+            .focus_node
+            .map_or(regions.len() <= 2, |focus| focus == owner_id);
+        if !draw_ghost_box {
+            continue;
+        }
+        let g = region.bounds.inflated(ghost_margin);
+        let gx0 = g.min_x().max(left_wall);
+        let gy0 = g.min_y().max(top_wall);
+        let gx1 = g.max_x().min(right_wall);
+        let gy1 = g.max_y().min(bottom_wall);
+        draw_rectangle_lines(
+            gx0,
+            gy0,
+            (gx1 - gx0).max(0.0),
+            (gy1 - gy0).max(0.0),
+            2.0,
+            palette::BULLET_GHOST_LINE,
+        );
+    }
 
-    draw_text(
-        format!("REGION #1 ({owner_a})"),
-        arena::BORDER_THICKNESS + 24.0,
-        top + 42.0,
-        34.0,
-        Color::from_rgba(140, 205, 255, 190),
-    );
-    draw_text(
-        "HANDOFF ZONE Z",
-        arena::SECTOR_SPLIT_X - 130.0,
-        top + 42.0,
-        30.0,
-        Color::from_rgba(160, 225, 255, 200),
-    );
-    draw_text(
-        format!("REGION #2 ({owner_b})"),
-        arena::HANDOFF_MAX_X + 36.0,
-        top + 42.0,
-        34.0,
-        Color::from_rgba(255, 185, 130, 190),
-    );
+    // 4. Region title badges inside every active region.
+    for &(owner_id, region) in &regions {
+        let b = region.bounds;
+        let rx0 = b.min_x().max(left_wall);
+        let ry0 = b.min_y().max(top_wall);
+        let accent = palette::shard_accent(owner_id);
+        draw_text(
+            format!("REGION #{} (N#{owner_id})", region.id),
+            rx0 + 18.0,
+            ry0 + 38.0,
+            30.0,
+            Color::new(accent.r, accent.g, accent.b, 0.85),
+        );
+    }
 }
 
 fn draw_dashed_v(x: f32, y0: f32, y1: f32, dash: f32, gap: f32, width: f32, color: Color) {
@@ -192,6 +194,15 @@ fn draw_dashed_v(x: f32, y0: f32, y1: f32, dash: f32, gap: f32, width: f32, colo
         let end = (y + dash).min(y1);
         draw_line(x, y, x, end, width, color);
         y += dash + gap;
+    }
+}
+
+fn draw_dashed_h(y: f32, x0: f32, x1: f32, dash: f32, gap: f32, width: f32, color: Color) {
+    let mut x = x0;
+    while x < x1 {
+        let end = (x + dash).min(x1);
+        draw_line(x, y, end, y, width, color);
+        x += dash + gap;
     }
 }
 
@@ -366,15 +377,19 @@ fn draw_telemetry_panel(state: &DebugClusterState, x: f32, width: f32, height: f
         .active_leader(now)
         .map_or_else(|| "none".to_owned(), |id| format!("Node #{id}"));
     let online_count = state.shards.values().filter(|o| !o.is_stale(now)).count();
+    let region_count = state.online_regions(now).len();
+    let standby = state.standby_node_ids(now);
+    let epoch = state.max_topology_epoch(now);
     let total_tanks = state.authoritative_tanks(now).len();
     let total_bullets = state.authoritative_bullets(now).len();
     let seq = state.max_committed_seq(now);
 
     for line in [
         format!(
-            "Matchmaster: {leader_str} | Shards: {online_count}/{}",
+            "Master: {leader_str} | Epoch: {epoch} | Shards: {online_count}/{}",
             state.shards.len()
         ),
+        format!("Regions: {region_count} | Standby: {standby:?}"),
         format!("Auth Tanks: {total_tanks} | Bullets: {total_bullets} | Seq: #{seq}"),
         format!(
             "Focus: {} | Ghosts:{} Zones:{}",

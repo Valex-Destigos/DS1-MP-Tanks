@@ -18,7 +18,7 @@ pub fn render_frame(state: &ClientState, camera: &ViewportCamera, aim_world: Vec
     draw_rectangle(view.x, view.y, view.w, view.h, palette::BACKGROUND);
 
     draw_grid(&view);
-    draw_overlap_zone();
+    draw_dynamic_regions(&state.regions);
     let drawn_obstacles = draw_obstacles(&state.map, camera);
     draw_powerups(state, camera);
     draw_bullets_and_impacts(state, camera);
@@ -141,60 +141,81 @@ fn draw_bullets_and_impacts(state: &ClientState, camera: &ViewportCamera) {
     }
 }
 
-fn draw_overlap_zone() {
-    let top = arena::BORDER_THICKNESS;
-    let height = arena::SIZE.y - 2.0 * arena::BORDER_THICKNESS;
-    let zone_width = arena::HANDOFF_MAX_X - arena::HANDOFF_MIN_X;
+fn draw_dynamic_regions(regions: &[protocol::Region]) {
+    let left_wall = arena::BORDER_THICKNESS;
+    let right_wall = arena::SIZE.x - arena::BORDER_THICKNESS;
+    let top_wall = arena::BORDER_THICKNESS;
+    let bottom_wall = arena::SIZE.y - arena::BORDER_THICKNESS;
+    let half = arena::HANDOFF_HALF_WIDTH;
+    const EDGE_EPS: f32 = 1.0;
 
-    draw_rectangle(
-        arena::HANDOFF_MIN_X,
-        top,
-        zone_width,
-        height,
-        palette::OVERLAP_ZONE_FILL,
-    );
+    // 1. Draw translucent crossover bands along every interior vertical and horizontal split edge.
+    for region in regions {
+        let b = region.bounds;
+        if b.max_x() < arena::SIZE.x - EDGE_EPS {
+            let split_x = b.max_x();
+            let y0 = b.min_y().max(top_wall);
+            let y1 = b.max_y().min(bottom_wall);
+            let band_x0 = (split_x - half).max(left_wall);
+            let band_x1 = (split_x + half).min(right_wall);
+            draw_rectangle(
+                band_x0,
+                y0,
+                (band_x1 - band_x0).max(0.0),
+                (y1 - y0).max(0.0),
+                palette::OVERLAP_ZONE_FILL,
+            );
+        }
+        if b.max_y() < arena::SIZE.y - EDGE_EPS {
+            let split_y = b.max_y();
+            let x0 = b.min_x().max(left_wall);
+            let x1 = b.max_x().min(right_wall);
+            let band_y0 = (split_y - half).max(top_wall);
+            let band_y1 = (split_y + half).min(bottom_wall);
+            draw_rectangle(
+                x0,
+                band_y0,
+                (x1 - x0).max(0.0),
+                (band_y1 - band_y0).max(0.0),
+                palette::OVERLAP_ZONE_FILL,
+            );
+        }
+    }
 
-    draw_dashed_vertical(
-        arena::HANDOFF_MIN_X,
-        top,
-        arena::SIZE.y - arena::BORDER_THICKNESS,
-        palette::OVERLAP_EDGE_LINE,
-    );
-    draw_dashed_vertical(
-        arena::HANDOFF_MAX_X,
-        top,
-        arena::SIZE.y - arena::BORDER_THICKNESS,
-        palette::OVERLAP_EDGE_LINE,
-    );
-    draw_dashed_vertical(
-        arena::SECTOR_SPLIT_X,
-        top,
-        arena::SIZE.y - arena::BORDER_THICKNESS,
-        palette::SECTOR_CENTER_LINE,
-    );
+    // 2. Draw dashed hysteresis boundary lines and center split lines on top of bands.
+    for region in regions {
+        let b = region.bounds;
+        if b.max_x() < arena::SIZE.x - EDGE_EPS {
+            let split_x = b.max_x();
+            let y0 = b.min_y().max(top_wall);
+            let y1 = b.max_y().min(bottom_wall);
+            let left_edge = (split_x - half).max(left_wall);
+            let right_edge = (split_x + half).min(right_wall);
+            draw_dashed_vertical(left_edge, y0, y1, palette::OVERLAP_EDGE_LINE);
+            draw_dashed_vertical(right_edge, y0, y1, palette::OVERLAP_EDGE_LINE);
+            draw_dashed_vertical(split_x, y0, y1, palette::SECTOR_CENTER_LINE);
+        }
+        if b.max_y() < arena::SIZE.y - EDGE_EPS {
+            let split_y = b.max_y();
+            let x0 = b.min_x().max(left_wall);
+            let x1 = b.max_x().min(right_wall);
+            let top_edge = (split_y - half).max(top_wall);
+            let bot_edge = (split_y + half).min(bottom_wall);
+            draw_dashed_horizontal(top_edge, x0, x1, palette::OVERLAP_EDGE_LINE);
+            draw_dashed_horizontal(bot_edge, x0, x1, palette::OVERLAP_EDGE_LINE);
+            draw_dashed_horizontal(split_y, x0, x1, palette::SECTOR_CENTER_LINE);
+        }
+    }
 
-    let label_y = top + 34.0;
+    // 3. Draw subtle region floor labels for any 1, 2, 3, 4+ tiling.
     let label_font = 22.0;
-    let sector_label_color = Color::from_rgba(255, 255, 255, 48);
-    let zone_label_color = Color::from_rgba(140, 205, 255, 80);
-
-    for (text, center_x, color) in [
-        ("SECTOR A", arena::HANDOFF_MIN_X * 0.5, sector_label_color),
-        ("CROSSOVER ZONE", arena::SECTOR_SPLIT_X, zone_label_color),
-        (
-            "SECTOR B",
-            (arena::HANDOFF_MAX_X + arena::SIZE.x) * 0.5,
-            sector_label_color,
-        ),
-    ] {
-        let dims = measure_text(text, None, label_font as u16, 1.0);
-        draw_text(
-            text,
-            center_x - dims.width * 0.5,
-            label_y,
-            label_font,
-            color,
-        );
+    let label_color = Color::from_rgba(255, 255, 255, 52);
+    for region in regions {
+        let label = format!("REGION #{}", region.id);
+        let dims = measure_text(&label, None, label_font as u16, 1.0);
+        let cx = region.bounds.center().x;
+        let ly = region.bounds.min_y().max(top_wall) + 34.0;
+        draw_text(&label, cx - dims.width * 0.5, ly, label_font, label_color);
     }
 }
 
@@ -204,6 +225,15 @@ fn draw_dashed_vertical(x: f32, y_start: f32, y_end: f32, color: Color) {
         let seg_end = (y + draw::OVERLAP_DASH_LEN).min(y_end);
         draw_line(x, y, x, seg_end, draw::OVERLAP_LINE_WIDTH, color);
         y += draw::OVERLAP_DASH_LEN + draw::OVERLAP_DASH_GAP;
+    }
+}
+
+fn draw_dashed_horizontal(y: f32, x_start: f32, x_end: f32, color: Color) {
+    let mut x = x_start;
+    while x < x_end {
+        let seg_end = (x + draw::OVERLAP_DASH_LEN).min(x_end);
+        draw_line(x, y, seg_end, y, draw::OVERLAP_LINE_WIDTH, color);
+        x += draw::OVERLAP_DASH_LEN + draw::OVERLAP_DASH_GAP;
     }
 }
 
@@ -384,8 +414,14 @@ fn draw_hud(state: &ClientState, drawn_obstacles: usize) {
         .current_region
         .map_or_else(|| "?".to_owned(), |id| format!("#{id}"));
     let tick_text = match state.server_tick {
-        Some(tick) => format!("Region {region_label} | Server tick: {tick}"),
-        None => format!("Region {region_label} | Waiting for snapshot..."),
+        Some(tick) => format!(
+            "Region {region_label} ({} regions) | Server tick: {tick}",
+            state.regions.len()
+        ),
+        None => format!(
+            "Region {region_label} ({} regions) | Waiting for snapshot...",
+            state.regions.len()
+        ),
     };
     let tank_text = match state.local_tank() {
         Some(t) => format!(
