@@ -1,7 +1,8 @@
 //! Cluster membership table, sector ownership, and backup failover assignment.
 
 use protocol::{ClusterNodeInfo, NodeId, SectorAssignmentInfo, SectorId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 
 /// Live membership entry tracked by the Matchmaster and workers.
 #[derive(Clone, Debug)]
@@ -139,6 +140,39 @@ impl ClusterMembership {
         }
     }
 
+    /// Returns the sorted IDs of crashed nodes that are still listed as primary
+    /// for at least one sector (e.g. a former Matchmaster that just crashed).
+    #[must_use]
+    pub fn crashed_primary_nodes(&self) -> Vec<NodeId> {
+        let mut crashed = BTreeSet::new();
+        for assignment in self.assignments.values() {
+            if !self.is_alive(assignment.primary) {
+                crashed.insert(assignment.primary);
+            }
+        }
+        crashed.into_iter().collect()
+    }
+
+    /// Returns an active `(sector, udp_addr)` owned by an alive primary node,
+    /// preferring Sector A first so standby redirects choose a deterministic target.
+    #[must_use]
+    pub fn any_active_sector_endpoint(&self) -> Option<(SectorId, SocketAddr)> {
+        if let Some(a) = self.assignments.get(&SectorId::SectorA)
+            && self.is_alive(a.primary)
+            && let Some(member) = self.member(a.primary)
+        {
+            return Some((a.sector, member.udp_addr));
+        }
+        for assignment in self.assignments.values() {
+            if self.is_alive(assignment.primary)
+                && let Some(member) = self.member(assignment.primary)
+            {
+                return Some((assignment.sector, member.udp_addr));
+            }
+        }
+        None
+    }
+
     /// Picks a distinct alive backup neighbor for every assigned sector.
     pub fn recompute_backups(&mut self) {
         let alive: Vec<NodeId> = self.alive_member_ids();
@@ -220,5 +254,31 @@ mod tests {
         assert!(!membership.is_alive(1));
         assert_eq!(membership.primary_for(SectorId::SectorA), Some(2));
         assert_eq!(membership.backup_for(SectorId::SectorA), None);
+    }
+
+    #[test]
+    fn crashed_primary_nodes_and_active_endpoint_helpers_work() {
+        let mut membership = ClusterMembership::new();
+        membership.upsert_member(info(1, SectorId::SectorA));
+        membership.upsert_member(info(2, SectorId::SectorB));
+
+        assert!(membership.crashed_primary_nodes().is_empty());
+        assert_eq!(
+            membership.any_active_sector_endpoint(),
+            Some((
+                SectorId::SectorA,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 25001))
+            ))
+        );
+
+        membership.mark_crashed(1);
+        assert_eq!(membership.crashed_primary_nodes(), vec![1]);
+        assert_eq!(
+            membership.any_active_sector_endpoint(),
+            Some((
+                SectorId::SectorB,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 25002))
+            ))
+        );
     }
 }
