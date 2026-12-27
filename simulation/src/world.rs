@@ -878,7 +878,7 @@ mod tests {
         });
         world.bullets.push(Bullet {
             owner_id: 2,
-            pos: vec2(80.0, 500.0),
+            pos: vec2(arena::GHOST_MIN_X - 40.0, 500.0),
             vel: vec2(750.0, 0.0),
             ttl: 1.0,
         });

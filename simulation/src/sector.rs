@@ -16,10 +16,19 @@ pub fn is_in_overlap_zone(x: f32) -> bool {
     (arena::HANDOFF_MIN_X..=arena::HANDOFF_MAX_X).contains(&x)
 }
 
-/// Returns `true` if `x` lies inside the inclusive outer ghost-visibility zone.
+/// Returns `true` if `x` lies inside the inclusive outer ghost-visibility zone
+/// used for point entities such as bullets.
 #[must_use]
 pub fn is_in_ghost_zone(x: f32) -> bool {
     (arena::GHOST_MIN_X..=arena::GHOST_MAX_X).contains(&x)
+}
+
+/// Returns `true` if `x` lies inside the inclusive tank ghost-visibility zone,
+/// which adds `TANK_GHOST_PADDING` beyond the bullet ghost zone so a firing tank
+/// always replicates whenever its newly spawned bullets do.
+#[must_use]
+pub fn is_in_tank_ghost_zone(x: f32) -> bool {
+    (arena::TANK_GHOST_MIN_X..=arena::TANK_GHOST_MAX_X).contains(&x)
 }
 
 /// Returns the sector owning coordinate `x` relative to the arena split line.
@@ -28,10 +37,13 @@ pub fn sector_for_x(x: f32) -> SectorId {
     SectorId::from_x(x, arena::SECTOR_SPLIT_X)
 }
 
-/// Returns the neighbor sector that should simulate a ghost for an entity owned by `owner` at `x`.
+/// Returns the neighbor sector that should simulate a ghost for a tank owned by `owner` at `x`.
+///
+/// Uses [`is_in_tank_ghost_zone`] (padded by `TANK_GHOST_PADDING`) so a tank firing
+/// across the ghost boundary is never omitted while its newly spawned bullets replicate.
 #[must_use]
 pub fn should_replicate_ghost(owner: SectorId, x: f32) -> Option<SectorId> {
-    if is_in_ghost_zone(x) {
+    if is_in_tank_ghost_zone(x) {
         Some(owner.other())
     } else {
         None
@@ -60,16 +72,44 @@ mod tests {
         let h_max = arena::HANDOFF_MAX_X;
         let g_min = arena::GHOST_MIN_X;
         let g_max = arena::GHOST_MAX_X;
+        let tg_min = arena::TANK_GHOST_MIN_X;
+        let tg_max = arena::TANK_GHOST_MAX_X;
 
-        // Outside outer ghost margin: neither replicated nor handed off.
-        assert_eq!(should_replicate_ghost(SectorId::SectorA, g_min - 1.0), None);
-        assert_eq!(should_handoff(SectorId::SectorA, g_min - 1.0), None);
-        assert_eq!(should_replicate_ghost(SectorId::SectorB, g_max + 1.0), None);
-        assert_eq!(should_handoff(SectorId::SectorB, g_max + 1.0), None);
-
-        // Between GHOST_MIN_X and HANDOFF_MIN_X (e.g. x = 704): ghosted to B without handoff!
+        // Outside outer padded tank ghost margin: neither replicated nor handed off.
         assert_eq!(
-            should_replicate_ghost(SectorId::SectorA, g_min),
+            should_replicate_ghost(SectorId::SectorA, tg_min - 1.0),
+            None
+        );
+        assert_eq!(should_handoff(SectorId::SectorA, tg_min - 1.0), None);
+        assert_eq!(
+            should_replicate_ghost(SectorId::SectorB, tg_max + 1.0),
+            None
+        );
+        assert_eq!(should_handoff(SectorId::SectorB, tg_max + 1.0), None);
+
+        // Tank just outside bullet ghost zone (barrel tip can enter bullet ghost zone)
+        // must still replicate to the neighbor shard so it never appears invisible when shooting.
+        assert!(!is_in_ghost_zone(g_min - 5.0));
+        assert_eq!(
+            should_replicate_ghost(SectorId::SectorA, g_min - 5.0),
+            Some(SectorId::SectorB)
+        );
+        assert!(!is_in_ghost_zone(g_max + 5.0));
+        assert_eq!(
+            should_replicate_ghost(SectorId::SectorB, g_max + 5.0),
+            Some(SectorId::SectorA)
+        );
+
+        // Tank near left arena wall (e.g. x = 115) replicates to B without handoff.
+        assert_eq!(
+            should_replicate_ghost(SectorId::SectorA, 115.0),
+            Some(SectorId::SectorB)
+        );
+        assert_eq!(should_handoff(SectorId::SectorA, 115.0), None);
+
+        // Between GHOST_MIN_X and HANDOFF_MIN_X (e.g. x = 704): ghosted to B without handoff.
+        assert_eq!(
+            should_replicate_ghost(SectorId::SectorA, tg_min),
             Some(SectorId::SectorB)
         );
         assert_eq!(
@@ -90,10 +130,10 @@ mod tests {
             Some(SectorId::SectorB)
         );
 
-        // Symmetrically for Sector B: ghosted between HANDOFF_MAX_X and GHOST_MAX_X,
+        // Symmetrically for Sector B: ghosted between HANDOFF_MAX_X and TANK_GHOST_MAX_X,
         // handed off only when crossing below HANDOFF_MIN_X.
         assert_eq!(
-            should_replicate_ghost(SectorId::SectorB, g_max),
+            should_replicate_ghost(SectorId::SectorB, tg_max),
             Some(SectorId::SectorA)
         );
         assert_eq!(
