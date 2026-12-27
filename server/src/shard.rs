@@ -405,6 +405,7 @@ impl ShardServer {
             .unwrap_or(primary_region.id);
         self.send_packet(&Packet::AssignTank { tank_id, region_id }, addr)
             .await;
+        self.send_region_layout_to(addr).await;
     }
 
     async fn handle_resume_tank(&mut self, addr: SocketAddr, tank_id: u32, name: String) {
@@ -429,6 +430,7 @@ impl ShardServer {
             .unwrap_or(primary_region_id);
         self.send_packet(&Packet::AssignTank { tank_id, region_id }, addr)
             .await;
+        self.send_region_layout_to(addr).await;
         let snapshot = Packet::ServerSnap(self.world.snapshot());
         self.send_packet(&snapshot, addr).await;
     }
@@ -471,6 +473,7 @@ impl ShardServer {
                 .unwrap_or(primary_region.id);
             self.send_packet(&Packet::AssignTank { tank_id, region_id }, addr)
                 .await;
+            self.send_region_layout_to(addr).await;
         }
     }
 
@@ -712,6 +715,39 @@ impl ShardServer {
             powerups: self.world.snapshot().powerups,
         };
         self.mesh.broadcast(&msg).await;
+        self.broadcast_region_layout_to_clients().await;
+    }
+
+    async fn send_region_layout_to(&self, addr: SocketAddr) {
+        let regions = self.effective_regions().await;
+        if regions.is_empty() {
+            return;
+        }
+        let pkt = Packet::RegionLayout {
+            epoch: self.membership.topology_epoch,
+            regions,
+        };
+        self.send_packet(&pkt, addr).await;
+    }
+
+    async fn broadcast_region_layout_to_clients(&self) {
+        if self.clients.is_empty() {
+            return;
+        }
+        let regions = self.effective_regions().await;
+        if regions.is_empty() {
+            return;
+        }
+        let pkt = Packet::RegionLayout {
+            epoch: self.membership.topology_epoch,
+            regions,
+        };
+        let Ok(bytes) = protocol::serialize_packet(&pkt) else {
+            return;
+        };
+        for (addr, _) in self.clients.iter() {
+            let _ = self.socket.send_to(&bytes, addr).await;
+        }
     }
 
     async fn replicate_checkpoints(&self) {
@@ -922,6 +958,7 @@ impl ShardServer {
                 assignments,
                 powerups,
             } => {
+                let prev_epoch = self.membership.topology_epoch;
                 self.membership
                     .apply_topology_update(leader_id, topology_epoch, &assignments);
                 if self.last_committed_event_seq == 0 && !powerups.is_empty() {
@@ -931,6 +968,9 @@ impl ShardServer {
                     self.health.set_leader(Some(leader_id), Instant::now());
                 }
                 self.leader_suspected = None;
+                if self.membership.topology_epoch > prev_epoch {
+                    self.broadcast_region_layout_to_clients().await;
+                }
 
                 let my_id = self.self_info.read().await.node_id;
                 if leader_id < my_id
@@ -1412,6 +1452,7 @@ impl ShardServer {
                     .unwrap_or(primary_region_id);
                 self.send_packet(&Packet::AssignTank { tank_id, region_id }, addr)
                     .await;
+                self.send_region_layout_to(addr).await;
             }
             if let Err(err) = self.socket.send_to(&bytes, addr).await {
                 eprintln!("Failed to send snapshot to {addr}: {err}");
@@ -1605,6 +1646,7 @@ impl ShardServer {
             region_id: target_region_id,
         };
         self.send_packet(&redirect, client_addr).await;
+        self.send_region_layout_to(client_addr).await;
         println!(
             "Handed off tank #{tank_id} to node #{} (region #{target_region_id}, {})",
             target.node_id, target.udp_addr
@@ -2086,6 +2128,7 @@ impl ShardServer {
                         addr,
                     )
                     .await;
+                    self.send_region_layout_to(addr).await;
                 }
             }
         }
@@ -3532,5 +3575,165 @@ mod tests {
             time::sleep(Duration::from_millis(15)).await;
         }
         assert_eq!(master.membership.primary_for(2), Some(info_s.node_id));
+    }
+
+    #[tokio::test]
+    async fn end_to_end_multi_region_split_corner_ghosts_layout_and_merge() {
+        let (mut master, info_m) =
+            spawn_test_node_with_role(10, DEFAULT_REGION_A, NodeRole::Matchmaster).await;
+        let (mut worker_b, info_b) =
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Worker).await;
+        let (mut standby, info_s) = spawn_test_node_with_role(3, 0, NodeRole::Worker).await;
+
+        worker_b.mesh.ensure_connected(info_m.clone()).await;
+        standby.mesh.ensure_connected(info_m.clone()).await;
+        standby.mesh.ensure_connected(info_b.clone()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.mesh.connected_peers().await.len() < 2
+            || worker_b.mesh.connected_peers().await.len() < 2
+            || standby.mesh.connected_peers().await.len() < 2
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while master.membership.standby_nodes() != vec![info_s.node_id]
+            || worker_b.membership.leader_id != Some(info_m.node_id)
+            || standby.membership.leader_id != Some(info_m.node_id)
+        {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut worker_b).await;
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Attach a client in Region #1 near the 3-way T-junction (950, 700) and a client
+        // in Region #2 bottom half (1500, 1050) that will be migrated during the split.
+        let c_left = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let c_bot = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let t_corner = master.world.spawn_tank_at(501, Vec2::new(950.0, 700.0)).id;
+        master.tank_regions.insert(t_corner, DEFAULT_REGION_A);
+        master
+            .clients
+            .insert_transferred(c_left.local_addr().unwrap(), t_corner, Instant::now());
+
+        let t_bot = worker_b
+            .world
+            .spawn_tank_at(502, Vec2::new(1500.0, 1050.0))
+            .id;
+        worker_b.tank_regions.insert(t_bot, DEFAULT_REGION_B);
+        worker_b
+            .clients
+            .insert_transferred(c_bot.local_addr().unwrap(), t_bot, Instant::now());
+
+        // (1) Live 2 -> 3 shard split of Region #2 along Y midpoint onto standby node #3.
+        let split = master
+            .request_split_region(DEFAULT_REGION_B, SplitAxis::Y, None, None)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.membership.topology_epoch < split.next_epoch
+            || worker_b.membership.topology_epoch < split.next_epoch
+            || standby.membership.topology_epoch < split.next_epoch
+        {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut worker_b).await;
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(master.membership.regions().len(), 3);
+        assert!(master.membership.standby_nodes().is_empty());
+
+        // (2) Verify seamless RedirectShard to migrated client AND 3-region RegionLayout to client #1.
+        let mut buf = [0u8; net::RECV_BUF_SIZE];
+        let mut got_redirect = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !got_redirect {
+            let (len, _) = time::timeout_at(deadline, c_bot.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if let Ok(Packet::RedirectShard {
+                tank_id,
+                new_udp_addr,
+                region_id,
+            }) = protocol::deserialize_packet(&buf[..len])
+                && tank_id == t_bot
+                && new_udp_addr == info_s.udp_addr
+                && region_id == 3
+            {
+                got_redirect = true;
+            }
+        }
+
+        let mut got_3_layout = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !got_3_layout {
+            let (len, _) = time::timeout_at(deadline, c_left.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if let Ok(Packet::RegionLayout { epoch, regions }) =
+                protocol::deserialize_packet(&buf[..len])
+                && epoch == split.next_epoch
+                && regions.len() == 3
+            {
+                got_3_layout = true;
+            }
+        }
+
+        // (3) 3-way corner ghost visibility: tank #501 at (950, 700) in Region #1 replicates
+        // simultaneously as a ghost to BOTH Region #2 (worker_b) AND Region #3 (standby)!
+        master.process_overlap_and_handoffs(Instant::now()).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while worker_b.world.ghost_tank(t_corner).is_none()
+            || standby.world.ghost_tank(t_corner).is_none()
+        {
+            drain_mesh(&mut worker_b).await;
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(worker_b.world.ghost_tank(t_corner).is_some());
+        assert!(standby.world.ghost_tank(t_corner).is_some());
+
+        // (4) Live 3 -> 2 merge returning node #3 to Standby and pushing 2-region RegionLayout.
+        let merge = master
+            .request_merge_regions(DEFAULT_REGION_B, 3)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.membership.topology_epoch < merge.next_epoch
+            || worker_b.membership.topology_epoch < merge.next_epoch
+            || standby.membership.topology_epoch < merge.next_epoch
+        {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut worker_b).await;
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(master.membership.regions().len(), 2);
+        assert_eq!(master.membership.standby_nodes(), vec![info_s.node_id]);
+        assert!(standby.owned_regions.is_empty());
+
+        let mut got_2_layout = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !got_2_layout {
+            let (len, _) = time::timeout_at(deadline, c_left.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if let Ok(Packet::RegionLayout { epoch, regions }) =
+                protocol::deserialize_packet(&buf[..len])
+                && epoch == merge.next_epoch
+                && regions.len() == 2
+            {
+                got_2_layout = true;
+            }
+        }
     }
 }

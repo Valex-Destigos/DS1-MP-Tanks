@@ -2,8 +2,8 @@
 
 use crate::config::net;
 use protocol::{
-    BulletSnapshot, DebugShardSnapshot, ImpactSnapshot, NodeId, NodeRole, PowerUpSnapshot,
-    RegionId, TankSnapshot,
+    BulletSnapshot, DebugShardSnapshot, ImpactSnapshot, NodeId, NodeRole, PowerUpSnapshot, Region,
+    TankSnapshot,
 };
 use simulation::WorldMap;
 use simulation::config::arena;
@@ -238,14 +238,45 @@ impl DebugClusterState {
         out
     }
 
-    /// Returns the owning node ID currently serving `region_id` among online shards, if any.
+    /// Returns the highest committed topology epoch observed across online shards.
     #[must_use]
-    pub fn online_owner_of(&self, region_id: RegionId, now: Instant) -> Option<NodeId> {
+    pub fn max_topology_epoch(&self, now: Instant) -> u64 {
         self.shards
             .values()
             .filter(|obs| !obs.is_stale(now))
-            .find(|obs| obs.snapshot.owned_regions.iter().any(|r| r.id == region_id))
+            .map(|obs| obs.snapshot.topology_epoch)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Returns all active regions across online shards paired with their owning node ID,
+    /// falling back to the latest topology assignments if individual shards have not yet reported.
+    #[must_use]
+    pub fn online_regions(&self, now: Instant) -> Vec<(NodeId, Region)> {
+        let mut by_region: BTreeMap<protocol::RegionId, (NodeId, Region)> = BTreeMap::new();
+        for obs in self.shards.values().filter(|o| !o.is_stale(now)) {
+            for &region in &obs.snapshot.owned_regions {
+                by_region.insert(region.id, (obs.snapshot.node_id, region));
+            }
+        }
+        if by_region.is_empty() {
+            for obs in self.shards.values().filter(|o| !o.is_stale(now)) {
+                for a in &obs.snapshot.assignments {
+                    by_region.insert(a.region.id, (a.primary, a.region));
+                }
+            }
+        }
+        by_region.into_values().collect()
+    }
+
+    /// Returns sorted IDs of online Standby nodes currently owning zero regions.
+    #[must_use]
+    pub fn standby_node_ids(&self, now: Instant) -> Vec<NodeId> {
+        self.shards
+            .values()
+            .filter(|obs| !obs.is_stale(now) && obs.snapshot.owned_regions.is_empty())
             .map(|obs| obs.snapshot.node_id)
+            .collect()
     }
 }
 
@@ -253,7 +284,7 @@ impl DebugClusterState {
 mod tests {
     use super::*;
     use glam::Vec2;
-    use protocol::{DEFAULT_REGION_A, DEFAULT_REGION_B, Rect, Region};
+    use protocol::{DEFAULT_REGION_A, DEFAULT_REGION_B, Rect, RegionId};
 
     fn sample_snap(
         node_id: NodeId,
@@ -316,9 +347,17 @@ mod tests {
         assert_eq!(state.active_leader(t0), Some(1));
         assert_eq!(state.max_committed_seq(t0), 7);
         assert_eq!(state.authoritative_tanks(t0).len(), 2);
-        assert_eq!(state.online_owner_of(DEFAULT_REGION_A, t0), Some(1));
-        assert_eq!(state.online_owner_of(DEFAULT_REGION_B, t0), Some(2));
+        assert_eq!(state.online_regions(t0).len(), 2);
+        assert!(state.standby_node_ids(t0).is_empty());
         assert_eq!(state.merged_scores(t0), vec![(20, 2), (10, 1)]);
+
+        // Standby node with 0 owned regions appears in standby_node_ids.
+        let mut standby_snap = sample_snap(3, NodeRole::Worker, DEFAULT_REGION_B, 30, 7);
+        standby_snap.owned_regions.clear();
+        standby_snap.authoritative_tanks.clear();
+        standby_snap.scores.clear();
+        state.apply_snapshot(standby_snap, t0);
+        assert_eq!(state.standby_node_ids(t0), vec![3]);
 
         // Focus filter narrows to a single shard.
         state.options.focus_node = Some(2);
@@ -336,6 +375,6 @@ mod tests {
         assert!(!state.shards[&1].is_stale(t_later));
         assert!(state.shards[&2].is_stale(t_later));
         assert_eq!(state.authoritative_tanks(t_later).len(), 1);
-        assert_eq!(state.online_owner_of(DEFAULT_REGION_B, t_later), None);
+        assert_eq!(state.online_regions(t_later).len(), 1);
     }
 }

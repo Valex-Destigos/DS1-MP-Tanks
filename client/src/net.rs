@@ -131,6 +131,11 @@ impl NetworkClient {
                     state.assign_local_tank(tank_id, region_id);
                 }
             }
+            Packet::RegionLayout { epoch, regions } => {
+                if src == self.server_addr {
+                    state.apply_region_layout(epoch, regions);
+                }
+            }
             Packet::RedirectShard {
                 tank_id,
                 new_udp_addr,

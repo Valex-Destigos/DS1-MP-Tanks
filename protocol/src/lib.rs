@@ -352,6 +352,11 @@ pub enum Packet {
         tank_id: u32,
         name: String,
     },
+    /// Authoritative N-region 2D tiling broadcast to clients whenever cluster topology changes.
+    RegionLayout {
+        epoch: u64,
+        regions: Vec<Region>,
+    },
     /// Passive read-only observer heartbeat sent by the `debug` visualizer (never spawns a tank).
     DebugSubscribe,
     /// Full per-shard telemetry snapshot streamed to passive `debug` observers.
@@ -751,6 +756,14 @@ mod tests {
                 tank_id: 420,
                 region_id: DEFAULT_REGION_A,
             },
+            Packet::RegionLayout {
+                epoch: 3,
+                regions: vec![
+                    Region::new(1, Rect::new(0.0, 0.0, 1000.0, 1400.0)),
+                    Region::new(2, Rect::new(1000.0, 0.0, 1000.0, 700.0)),
+                    Region::new(3, Rect::new(1000.0, 700.0, 1000.0, 700.0)),
+                ],
+            },
             Packet::DebugSubscribe,
             Packet::DebugShardSnap(Box::new(DebugShardSnapshot {
                 node_id: 1,
@@ -834,6 +847,15 @@ mod tests {
         assert_eq!(right, Rect::new(1000.0, 0.0, 1000.0, 1400.0));
         assert_eq!(left.merge_with(right), Some(arena));
         assert!(arena.split_along(SplitAxis::X, 200.0, 480.0).is_none());
+
+        // 2D BSP split/merge invariants: recursive X then Y splits preserve exact total area
+        // and only edge-matching siblings can re-merge.
+        let (r2_top, r2_bot) = right.split_along(SplitAxis::Y, 700.0, 480.0).unwrap();
+        let total_area = left.w * left.h + r2_top.w * r2_top.h + r2_bot.w * r2_bot.h;
+        assert!((total_area - arena.w * arena.h).abs() < 1e-2);
+        assert!(left.merge_with(r2_top).is_none());
+        assert!(left.merge_with(r2_bot).is_none());
+        assert_eq!(r2_top.merge_with(r2_bot), Some(right));
     }
 
     #[test]
