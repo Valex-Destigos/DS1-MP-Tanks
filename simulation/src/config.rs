@@ -20,10 +20,10 @@ pub mod arena {
 
     /// Four balanced symmetric spawn points (2 in Sector A, 2 in Sector B).
     pub const SPAWN_POINTS: [Vec2; 4] = [
-        Vec2::new(220.0, 260.0),
-        Vec2::new(220.0, 1140.0),
-        Vec2::new(1780.0, 260.0),
-        Vec2::new(1780.0, 1140.0),
+        Vec2::new(180.0, 220.0),
+        Vec2::new(180.0, 1180.0),
+        Vec2::new(1820.0, 220.0),
+        Vec2::new(1820.0, 1180.0),
     ];
 
     /// Primary fallback spawn point (Sector A upper-left).

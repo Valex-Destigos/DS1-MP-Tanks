@@ -171,6 +171,30 @@ fn draw_overlap_zone() {
         arena::SIZE.y - arena::BORDER_THICKNESS,
         palette::SECTOR_CENTER_LINE,
     );
+
+    let label_y = top + 34.0;
+    let label_font = 22.0;
+    let sector_label_color = Color::from_rgba(255, 255, 255, 48);
+    let zone_label_color = Color::from_rgba(140, 205, 255, 80);
+
+    for (text, center_x, color) in [
+        ("SECTOR A", arena::HANDOFF_MIN_X * 0.5, sector_label_color),
+        ("CROSSOVER ZONE", arena::SECTOR_SPLIT_X, zone_label_color),
+        (
+            "SECTOR B",
+            (arena::HANDOFF_MAX_X + arena::SIZE.x) * 0.5,
+            sector_label_color,
+        ),
+    ] {
+        let dims = measure_text(text, None, label_font as u16, 1.0);
+        draw_text(
+            text,
+            center_x - dims.width * 0.5,
+            label_y,
+            label_font,
+            color,
+        );
+    }
 }
 
 fn draw_dashed_vertical(x: f32, y_start: f32, y_end: f32, color: Color) {

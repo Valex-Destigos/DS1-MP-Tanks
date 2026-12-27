@@ -34,59 +34,59 @@ impl WorldMap {
             Rect::new(0.0, 0.0, t, h),
             Rect::new(w - t, 0.0, t, h),
             // Quadrant L-shaped spawn cover (Sector A)
-            Rect::new(360.0, 210.0, 160.0, 28.0),
-            Rect::new(360.0, 210.0, 28.0, 170.0),
-            Rect::new(360.0, 1162.0, 160.0, 28.0),
-            Rect::new(360.0, 1020.0, 28.0, 170.0),
+            Rect::new(310.0, 180.0, 140.0, 28.0),
+            Rect::new(310.0, 180.0, 28.0, 150.0),
+            Rect::new(310.0, 1192.0, 140.0, 28.0),
+            Rect::new(310.0, 1070.0, 28.0, 150.0),
             // Quadrant L-shaped spawn cover (Sector B, mirrored across x = 1000)
-            Rect::new(1480.0, 210.0, 160.0, 28.0),
-            Rect::new(1612.0, 210.0, 28.0, 170.0),
-            Rect::new(1480.0, 1162.0, 160.0, 28.0),
-            Rect::new(1612.0, 1020.0, 28.0, 170.0),
-            // Mid-sector bunker walls flanking the open center lane
-            Rect::new(680.0, 420.0, 32.0, 180.0),
-            Rect::new(680.0, 800.0, 32.0, 180.0),
-            Rect::new(1288.0, 420.0, 32.0, 180.0),
-            Rect::new(1288.0, 800.0, 32.0, 180.0),
+            Rect::new(1550.0, 180.0, 140.0, 28.0),
+            Rect::new(1662.0, 180.0, 28.0, 150.0),
+            Rect::new(1550.0, 1192.0, 140.0, 28.0),
+            Rect::new(1662.0, 1070.0, 28.0, 150.0),
+            // Mid-sector bunker walls framing the blue crossover zone
+            Rect::new(580.0, 400.0, 30.0, 180.0),
+            Rect::new(580.0, 820.0, 30.0, 180.0),
+            Rect::new(1390.0, 400.0, 30.0, 180.0),
+            Rect::new(1390.0, 820.0, 30.0, 180.0),
             // Side lane low-mid horizontal cover
-            Rect::new(220.0, 686.0, 200.0, 28.0),
-            Rect::new(1580.0, 686.0, 200.0, 28.0),
+            Rect::new(170.0, 686.0, 170.0, 28.0),
+            Rect::new(1660.0, 686.0, 170.0, 28.0),
         ];
 
         let rocks = vec![
             // Sector A tactical boulders
             Rock {
-                pos: vec2(560.0, 520.0),
-                radius: 26.0,
+                pos: vec2(455.0, 560.0),
+                radius: 24.0,
             },
             Rock {
-                pos: vec2(560.0, 880.0),
-                radius: 26.0,
+                pos: vec2(455.0, 840.0),
+                radius: 24.0,
             },
             Rock {
-                pos: vec2(696.0, 190.0),
-                radius: 30.0,
+                pos: vec2(640.0, 200.0),
+                radius: 28.0,
             },
             Rock {
-                pos: vec2(696.0, 1210.0),
-                radius: 30.0,
+                pos: vec2(640.0, 1200.0),
+                radius: 28.0,
             },
             // Sector B mirrored boulders
             Rock {
-                pos: vec2(1440.0, 520.0),
-                radius: 26.0,
+                pos: vec2(1545.0, 560.0),
+                radius: 24.0,
             },
             Rock {
-                pos: vec2(1440.0, 880.0),
-                radius: 26.0,
+                pos: vec2(1545.0, 840.0),
+                radius: 24.0,
             },
             Rock {
-                pos: vec2(1304.0, 190.0),
-                radius: 30.0,
+                pos: vec2(1360.0, 200.0),
+                radius: 28.0,
             },
             Rock {
-                pos: vec2(1304.0, 1210.0),
-                radius: 30.0,
+                pos: vec2(1360.0, 1200.0),
+                radius: 28.0,
             },
         ];
 
