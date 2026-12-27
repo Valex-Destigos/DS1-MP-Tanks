@@ -9,6 +9,10 @@ pub mod view {
     pub const WINDOW_TITLE: &str = "MP Tanks";
     pub const WINDOW_WIDTH: i32 = 1280;
     pub const WINDOW_HEIGHT: i32 = 720;
+    /// Fixed logical world-space viewport dimensions so every client sees the same FOV
+    /// regardless of window size or monitor resolution.
+    pub const VIEW_WORLD_WIDTH: f32 = 1280.0;
+    pub const VIEW_WORLD_HEIGHT: f32 = 720.0;
     pub const MSAA_SAMPLES: i32 = 4;
     pub const FOLLOW_SHARPNESS: f32 = 8.0;
     pub const MAX_DT: f32 = 1.0 / 20.0;
@@ -188,6 +192,7 @@ pub mod hud {
 pub mod palette {
     use super::*;
 
+    pub const LETTERBOX_BG: Color = Color::from_rgba(12, 14, 18, 255);
     pub const BACKGROUND: Color = Color::from_rgba(28, 32, 38, 255);
     pub const GRID_LINE: Color = Color::from_rgba(255, 255, 255, 18);
 

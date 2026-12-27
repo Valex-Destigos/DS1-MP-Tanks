@@ -10,11 +10,12 @@ use simulation::physics::Rect as SimRect;
 
 /// Renders the entire frame (world space followed by screen-space HUD).
 pub fn render_frame(state: &ClientState, camera: &ViewportCamera, aim_world: Vec2) {
-    clear_background(palette::BACKGROUND);
+    clear_background(palette::LETTERBOX_BG);
 
     // --- World Space ---
     camera.apply();
     let view = camera.visible_rect();
+    draw_rectangle(view.x, view.y, view.w, view.h, palette::BACKGROUND);
 
     draw_grid(&view);
     draw_overlap_zone();
