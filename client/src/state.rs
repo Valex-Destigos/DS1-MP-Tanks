@@ -1,13 +1,15 @@
-//! Non-authoritative client mirror of the server's latest snapshot.
+//! Non-authoritative client mirror of the server's snapshots with smooth interpolation.
 
+use crate::config::view;
 use macroquad::prelude::Vec2;
 use protocol::{BulletSnapshot, ImpactSnapshot, PowerUpSnapshot, ServerSnapshot, TankSnapshot};
 use simulation::WorldMap;
-use simulation::config::{arena, tank};
+use simulation::config::{arena, bullet, tank};
 use simulation::physics::shortest_angle_diff;
 use std::collections::BTreeMap;
+use std::f32::consts::TAU;
 
-/// Visual representation of a tank driven by server-authoritative snapshots.
+/// Visual representation of a tank smoothly interpolated between server snapshots.
 #[derive(Clone, Debug)]
 pub struct RenderTank {
     pub id: u32,
@@ -19,6 +21,12 @@ pub struct RenderTank {
     pub left_tread_phase: f32,
     pub right_tread_phase: f32,
     pub hp: u8,
+    prev_pos: Vec2,
+    target_pos: Vec2,
+    prev_hull_angle: f32,
+    target_hull_angle: f32,
+    prev_aim_angle: f32,
+    target_aim_angle: f32,
 }
 
 impl RenderTank {
@@ -34,14 +42,55 @@ impl RenderTank {
             left_tread_phase: 0.0,
             right_tread_phase: 0.0,
             hp: snap.hp,
+            prev_pos: snap.position,
+            target_pos: snap.position,
+            prev_hull_angle: snap.rotation,
+            target_hull_angle: snap.rotation,
+            prev_aim_angle: snap.aim_angle,
+            target_aim_angle: snap.aim_angle,
         }
     }
 
-    /// Updates authoritative pose from a snapshot and advances tread animation purely visually.
-    fn apply_pose(&mut self, snap: TankSnapshot) {
-        let turn_step = shortest_angle_diff(self.hull_angle, snap.rotation);
-        let forward = Vec2::from_angle(snap.rotation);
-        let forward_travel = (snap.position - self.pos).dot(forward);
+    /// Sets a new authoritative target pose while preserving visual continuity.
+    fn apply_target(&mut self, snap: TankSnapshot) {
+        self.name = snap.name;
+        self.color_index = snap.color_index;
+        self.hp = snap.hp;
+
+        // Large jumps (e.g. respawn across the arena) snap immediately instead of gliding.
+        if snap.position.distance_squared(self.pos) > view::TELEPORT_SNAP_DIST_SQ {
+            self.pos = snap.position;
+            self.prev_pos = snap.position;
+            self.target_pos = snap.position;
+            self.hull_angle = snap.rotation;
+            self.prev_hull_angle = snap.rotation;
+            self.target_hull_angle = snap.rotation;
+            self.aim_angle = snap.aim_angle;
+            self.prev_aim_angle = snap.aim_angle;
+            self.target_aim_angle = snap.aim_angle;
+            return;
+        }
+
+        // Start the next interpolation segment from the currently rendered pose.
+        self.prev_pos = self.pos;
+        self.target_pos = snap.position;
+        self.prev_hull_angle = self.hull_angle;
+        self.target_hull_angle = snap.rotation;
+        self.prev_aim_angle = self.aim_angle;
+        self.target_aim_angle = snap.aim_angle;
+    }
+
+    /// Interpolates rendered pose and tread phases between `prev_*` and `target_*`.
+    fn interpolate(&mut self, alpha: f32) {
+        let next_pos = self.prev_pos.lerp(self.target_pos, alpha);
+        let hull_diff = shortest_angle_diff(self.prev_hull_angle, self.target_hull_angle);
+        let next_hull = (self.prev_hull_angle + hull_diff * alpha).rem_euclid(TAU);
+        let aim_diff = shortest_angle_diff(self.prev_aim_angle, self.target_aim_angle);
+        let next_aim = (self.prev_aim_angle + aim_diff * alpha).rem_euclid(TAU);
+
+        let turn_step = shortest_angle_diff(self.hull_angle, next_hull);
+        let forward = Vec2::from_angle(next_hull);
+        let forward_travel = (next_pos - self.pos).dot(forward);
         let rotational_arc = turn_step * tank::TREAD_LATERAL_OFFSET;
 
         self.left_tread_phase = (self.left_tread_phase + forward_travel + rotational_arc)
@@ -49,26 +98,44 @@ impl RenderTank {
         self.right_tread_phase = (self.right_tread_phase + forward_travel - rotational_arc)
             .rem_euclid(tank::TREAD_CLEAT_SPACING);
 
-        self.name = snap.name;
-        self.color_index = snap.color_index;
-        self.pos = snap.position;
-        self.hull_angle = snap.rotation;
-        self.aim_angle = snap.aim_angle;
-        self.hp = snap.hp;
+        self.pos = next_pos;
+        self.hull_angle = next_hull;
+        self.aim_angle = next_aim;
     }
 }
 
-/// Client-side render state hydrated exclusively from incoming [`ServerSnapshot`]s.
+/// Visual representation of a bullet advanced smoothly along its velocity between snapshots.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderBullet {
+    pub base_pos: Vec2,
+    pub pos: Vec2,
+    pub velocity: Vec2,
+}
+
+impl RenderBullet {
+    #[must_use]
+    fn from_snapshot(snap: BulletSnapshot) -> Self {
+        Self {
+            base_pos: snap.position,
+            pos: snap.position,
+            velocity: snap.velocity,
+        }
+    }
+}
+
+/// Client-side render state hydrated from incoming [`ServerSnapshot`]s and smoothed per frame.
 pub struct ClientState {
     pub map: WorldMap,
     pub tanks: BTreeMap<u32, RenderTank>,
-    pub bullets: Vec<BulletSnapshot>,
+    pub bullets: Vec<RenderBullet>,
     pub impacts: Vec<ImpactSnapshot>,
     pub powerups: Vec<PowerUpSnapshot>,
     pub scores: Vec<(u32, u32)>,
     pub local_tank_id: Option<u32>,
     pub server_tick: Option<u64>,
     pub current_sector: Option<protocol::SectorId>,
+    interp_elapsed: f32,
+    interp_duration: f32,
 }
 
 impl Default for ClientState {
@@ -90,6 +157,8 @@ impl ClientState {
             local_tank_id: None,
             server_tick: None,
             current_sector: None,
+            interp_elapsed: 0.0,
+            interp_duration: view::SERVER_TICK_DT,
         }
     }
 
@@ -106,14 +175,20 @@ impl ClientState {
         if self.server_tick.is_some_and(|last| snapshot.tick <= last) {
             return;
         }
+        let delta_ticks = self
+            .server_tick
+            .map_or(1, |last| snapshot.tick.saturating_sub(last));
         self.server_tick = Some(snapshot.tick);
+        self.interp_elapsed = 0.0;
+        self.interp_duration = (delta_ticks as f32 * view::SERVER_TICK_DT)
+            .clamp(view::SERVER_TICK_DT, view::MAX_INTERP_DURATION);
 
         let mut next_tanks = BTreeMap::new();
         for snap in snapshot.tanks {
             let id = snap.id;
             let render_tank = match self.tanks.remove(&id) {
                 Some(mut existing) => {
-                    existing.apply_pose(snap);
+                    existing.apply_target(snap);
                     existing
                 }
                 None => RenderTank::from_snapshot(snap),
@@ -121,15 +196,43 @@ impl ClientState {
             next_tanks.insert(id, render_tank);
         }
         self.tanks = next_tanks;
-        self.bullets = snapshot.bullets;
+        self.bullets = snapshot
+            .bullets
+            .into_iter()
+            .map(RenderBullet::from_snapshot)
+            .collect();
         self.impacts = snapshot.impacts;
         self.powerups = snapshot.powerups;
         self.scores = snapshot.scores;
     }
 
+    /// Advances smooth tank interpolation, velocity-based bullet motion, and impact decay.
+    pub fn interpolate(&mut self, dt: f32) {
+        self.interp_elapsed += dt;
+        let alpha = (self.interp_elapsed / self.interp_duration).clamp(0.0, 1.0);
+
+        for tank in self.tanks.values_mut() {
+            tank.interpolate(alpha);
+        }
+
+        let bullet_t = self.interp_elapsed.min(view::MAX_BULLET_EXTRAP_SECS);
+        for b in &mut self.bullets {
+            let candidate = b.base_pos + b.velocity * bullet_t;
+            if !self.map.intersects_circle(candidate, bullet::RADIUS) {
+                b.pos = candidate;
+            }
+        }
+
+        for impact in &mut self.impacts {
+            impact.ttl = (impact.ttl - dt).max(0.0);
+        }
+    }
+
     /// Resets per-shard tick state when redirected to a new shard worker.
     pub fn on_shard_redirect(&mut self, sector: protocol::SectorId) {
         self.server_tick = None;
+        self.interp_elapsed = 0.0;
+        self.interp_duration = view::SERVER_TICK_DT;
         self.current_sector = Some(sector);
     }
 
@@ -164,30 +267,47 @@ mod tests {
     use super::*;
     use protocol::TankSnapshot;
 
+    fn snapshot_with_tank(
+        tick: u64,
+        pos: Vec2,
+        rot: f32,
+        aim: f32,
+        bullets: Vec<BulletSnapshot>,
+    ) -> ServerSnapshot {
+        ServerSnapshot {
+            tick,
+            tanks: vec![TankSnapshot {
+                id: 1,
+                name: "Ace".to_owned(),
+                color_index: 2,
+                position: pos,
+                rotation: rot,
+                aim_angle: aim,
+                hp: 100,
+            }],
+            bullets,
+            impacts: Vec::new(),
+            powerups: Vec::new(),
+            scores: vec![(1, 2)],
+        }
+    }
+
     #[test]
     fn apply_snapshot_updates_and_drops_stale_ticks() {
         let mut state = ClientState::new();
         state.assign_local_tank(1, protocol::SectorId::SectorA);
         assert_eq!(state.current_sector, Some(protocol::SectorId::SectorA));
 
-        state.apply_snapshot(ServerSnapshot {
-            tick: 5,
-            tanks: vec![TankSnapshot {
-                id: 1,
-                name: "Ace".to_owned(),
-                color_index: 2,
-                position: Vec2::new(300.0, 400.0),
-                rotation: 1.0,
-                aim_angle: 1.5,
-                hp: 100,
-            }],
-            bullets: vec![BulletSnapshot {
+        state.apply_snapshot(snapshot_with_tank(
+            5,
+            Vec2::new(300.0, 400.0),
+            1.0,
+            1.5,
+            vec![BulletSnapshot {
                 position: Vec2::new(350.0, 400.0),
+                velocity: Vec2::new(750.0, 0.0),
             }],
-            impacts: Vec::new(),
-            powerups: Vec::new(),
-            scores: vec![(1, 2)],
-        });
+        ));
 
         assert_eq!(state.server_tick, Some(5));
         assert_eq!(state.local_tank().unwrap().pos, Vec2::new(300.0, 400.0));
@@ -197,25 +317,94 @@ mod tests {
         assert_eq!(state.bullets.len(), 1);
 
         // Older/duplicate tick must be ignored.
-        state.apply_snapshot(ServerSnapshot {
-            tick: 4,
-            tanks: vec![TankSnapshot {
-                id: 1,
-                name: "Old".to_owned(),
-                color_index: 0,
-                position: Vec2::new(10.0, 10.0),
-                rotation: 0.0,
-                aim_angle: 0.0,
-                hp: 50,
-            }],
-            bullets: Vec::new(),
-            impacts: Vec::new(),
-            powerups: Vec::new(),
-            scores: Vec::new(),
-        });
+        state.apply_snapshot(snapshot_with_tank(
+            4,
+            Vec2::new(10.0, 10.0),
+            0.0,
+            0.0,
+            Vec::new(),
+        ));
 
         assert_eq!(state.server_tick, Some(5));
         assert_eq!(state.local_tank().unwrap().pos, Vec2::new(300.0, 400.0));
         assert_eq!(state.bullets.len(), 1);
+    }
+
+    #[test]
+    fn tank_interpolates_smoothly_and_wraps_shortest_angle() {
+        let mut state = ClientState::new();
+        state.assign_local_tank(1, protocol::SectorId::SectorA);
+
+        state.apply_snapshot(snapshot_with_tank(
+            1,
+            Vec2::new(400.0, 500.0),
+            TAU - 0.1,
+            0.1,
+            Vec::new(),
+        ));
+        state.apply_snapshot(snapshot_with_tank(
+            2,
+            Vec2::new(460.0, 500.0),
+            0.1,
+            TAU - 0.1,
+            Vec::new(),
+        ));
+
+        state.interpolate(view::SERVER_TICK_DT * 0.5);
+        let mid = state.local_tank().unwrap();
+        assert!((mid.pos.x - 430.0).abs() < 1e-3);
+        // Shortest path across 0 / TAU passes through ~0, not ~PI.
+        assert!(shortest_angle_diff(mid.hull_angle, 0.0).abs() < 1e-3);
+        assert!(shortest_angle_diff(mid.aim_angle, 0.0).abs() < 1e-3);
+
+        state.interpolate(view::SERVER_TICK_DT);
+        let end = state.local_tank().unwrap();
+        assert!((end.pos.x - 460.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn large_teleport_snaps_immediately_without_lerping() {
+        let mut state = ClientState::new();
+        state.assign_local_tank(1, protocol::SectorId::SectorA);
+
+        state.apply_snapshot(snapshot_with_tank(
+            1,
+            Vec2::new(180.0, 220.0),
+            0.0,
+            0.0,
+            Vec::new(),
+        ));
+        state.apply_snapshot(snapshot_with_tank(
+            2,
+            Vec2::new(1200.0, 900.0),
+            0.0,
+            0.0,
+            Vec::new(),
+        ));
+
+        assert_eq!(state.local_tank().unwrap().pos, Vec2::new(1200.0, 900.0));
+    }
+
+    #[test]
+    fn bullet_advances_along_velocity_with_extrapolation_clamp() {
+        let mut state = ClientState::new();
+        state.apply_snapshot(snapshot_with_tank(
+            1,
+            Vec2::new(200.0, 500.0),
+            0.0,
+            0.0,
+            vec![BulletSnapshot {
+                position: Vec2::new(200.0, 500.0),
+                velocity: Vec2::new(750.0, 0.0),
+            }],
+        ));
+
+        state.interpolate(0.02);
+        assert!((state.bullets[0].pos.x - 215.0).abs() < 1e-3);
+
+        // Advancing far past MAX_BULLET_EXTRAP_SECS clamps bullet extrapolation.
+        state.interpolate(1.0);
+        let expected_max = 200.0 + 750.0 * view::MAX_BULLET_EXTRAP_SECS;
+        assert!((state.bullets[0].pos.x - expected_max).abs() < 1e-3);
     }
 }

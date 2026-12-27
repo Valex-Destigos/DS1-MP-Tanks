@@ -4,7 +4,7 @@
 
 use macroquad::prelude::Color;
 
-/// Window and camera smoothing constants.
+/// Window, camera smoothing, and entity interpolation constants.
 pub mod view {
     pub const WINDOW_TITLE: &str = "MP Tanks";
     pub const WINDOW_WIDTH: i32 = 1280;
@@ -12,6 +12,15 @@ pub mod view {
     pub const MSAA_SAMPLES: i32 = 4;
     pub const FOLLOW_SHARPNESS: f32 = 8.0;
     pub const MAX_DT: f32 = 1.0 / 20.0;
+
+    /// Expected server tick period used to pace tank interpolation between snapshots.
+    pub const SERVER_TICK_DT: f32 = 1.0 / 30.0;
+    /// Upper bound on snapshot interpolation duration when packets arrive late or drop.
+    pub const MAX_INTERP_DURATION: f32 = 0.15;
+    /// Maximum time a bullet extrapolates along its velocity between snapshots.
+    pub const MAX_BULLET_EXTRAP_SECS: f32 = 0.06;
+    /// Squared distance threshold above which a tank snaps immediately (e.g. respawn).
+    pub const TELEPORT_SNAP_DIST_SQ: f32 = 200.0 * 200.0;
 }
 
 /// UDP client socket, discovery, and input transmission settings.

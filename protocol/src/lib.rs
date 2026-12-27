@@ -356,6 +356,7 @@ pub struct TankSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 pub struct BulletSnapshot {
     pub position: Vec2,
+    pub velocity: Vec2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -529,6 +530,7 @@ mod tests {
             tanks: vec![tank1_snap.clone(), tank2_snap.clone()],
             bullets: vec![BulletSnapshot {
                 position: Vec2::new(400.0, 200.0),
+                velocity: Vec2::new(750.0, 0.0),
             }],
             impacts: vec![ImpactSnapshot {
                 position: Vec2::new(510.0, 305.0),

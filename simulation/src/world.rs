@@ -23,7 +23,10 @@ pub struct Bullet {
 impl Bullet {
     #[must_use]
     pub fn to_snapshot(&self) -> BulletSnapshot {
-        BulletSnapshot { position: self.pos }
+        BulletSnapshot {
+            position: self.pos,
+            velocity: self.vel,
+        }
     }
 
     #[must_use]

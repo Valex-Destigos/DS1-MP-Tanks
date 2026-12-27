@@ -122,8 +122,8 @@ fn draw_powerups(state: &ClientState, camera: &ViewportCamera) {
 
 fn draw_bullets_and_impacts(state: &ClientState, camera: &ViewportCamera) {
     for b in &state.bullets {
-        if camera.is_circle_visible(b.position, bullet::RADIUS) {
-            draw_circle(b.position.x, b.position.y, bullet::RADIUS, palette::BULLET);
+        if camera.is_circle_visible(b.pos, bullet::RADIUS) {
+            draw_circle(b.pos.x, b.pos.y, bullet::RADIUS, palette::BULLET);
         }
     }
 

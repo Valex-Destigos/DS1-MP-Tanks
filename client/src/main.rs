@@ -85,6 +85,7 @@ async fn main() {
         network.retry_join_if_unassigned(dt, &state);
         network.send_input_if_due(dt, cmd.frame);
 
+        state.interpolate(dt);
         state.update_local_aim(cmd.aim_world);
         camera.follow(state.focus_pos(), dt);
 
