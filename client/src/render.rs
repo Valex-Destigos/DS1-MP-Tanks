@@ -380,10 +380,12 @@ fn draw_crosshair(pos: Vec2) {
 }
 
 fn draw_hud(state: &ClientState, drawn_obstacles: usize) {
-    let sector_label = state.current_sector.map_or("?", protocol::SectorId::as_str);
+    let region_label = state
+        .current_region
+        .map_or_else(|| "?".to_owned(), |id| format!("#{id}"));
     let tick_text = match state.server_tick {
-        Some(tick) => format!("Sector {sector_label} | Server tick: {tick}"),
-        None => format!("Sector {sector_label} | Waiting for snapshot..."),
+        Some(tick) => format!("Region {region_label} | Server tick: {tick}"),
+        None => format!("Region {region_label} | Waiting for snapshot..."),
     };
     let tank_text = match state.local_tank() {
         Some(t) => format!(

@@ -7,7 +7,7 @@ use crate::tank::Tank;
 use glam::Vec2;
 use protocol::{
     BulletSnapshot, BulletTransfer, GameEvent, ImpactSnapshot, InputFrame, NodeId, PowerUpKind,
-    PowerUpSnapshot, SectorId, ServerSnapshot, TankTransferState,
+    PowerUpSnapshot, Region, RegionId, ServerSnapshot, TankTransferState,
 };
 use std::collections::{BTreeMap, HashSet};
 
@@ -82,10 +82,10 @@ pub struct World {
     pub map: WorldMap,
     tanks: BTreeMap<u32, Tank>,
     inputs: BTreeMap<u32, InputFrame>,
-    /// Non-authoritative ghost tanks mirrored from neighbor shards inside overlap zone `Z`.
-    ghost_tanks: BTreeMap<u32, (Tank, Option<InputFrame>)>,
-    /// Non-authoritative ghost bullets mirrored from neighbor shards inside overlap zone `Z`.
-    ghost_bullets: Vec<Bullet>,
+    /// Non-authoritative ghost tanks mirrored from neighbor shards keyed by `source_region`.
+    ghost_tanks: BTreeMap<RegionId, BTreeMap<u32, (Tank, Option<InputFrame>)>>,
+    /// Non-authoritative ghost bullets mirrored from neighbor shards keyed by `source_region`.
+    ghost_bullets: BTreeMap<RegionId, Vec<Bullet>>,
     pub bullets: Vec<Bullet>,
     pub impacts: Vec<Impact>,
     pub powerups: BTreeMap<u32, (Vec2, PowerUpKind)>,
@@ -122,7 +122,7 @@ impl World {
             tanks: BTreeMap::new(),
             inputs: BTreeMap::new(),
             ghost_tanks: BTreeMap::new(),
-            ghost_bullets: Vec::new(),
+            ghost_bullets: BTreeMap::new(),
             bullets: Vec::new(),
             impacts: Vec::new(),
             powerups: BTreeMap::new(),
@@ -213,18 +213,23 @@ impl World {
         id
     }
 
-    /// Spawns a new tank inside `sector`'s designated spawn points.
-    pub fn spawn_tank_in_sector(&mut self, sector: SectorId) -> u32 {
+    /// Spawns a new tank inside `region`'s bounds, preferring preset spawn points inside the region.
+    pub fn spawn_tank_in_region(&mut self, region: &Region) -> u32 {
         let id = self.next_tank_id;
         self.next_tank_id = self.next_tank_id.wrapping_add(1);
-        let sector_spawns: Vec<Vec2> = arena::SPAWN_POINTS
+        let region_spawns: Vec<Vec2> = arena::SPAWN_POINTS
             .into_iter()
-            .filter(|p| SectorId::from_x(p.x, arena::SECTOR_SPLIT_X) == sector)
+            .filter(|&p| region.bounds.contains_partition(p, arena::SIZE))
             .collect();
-        let spawn = if sector_spawns.is_empty() {
-            arena::SPAWN_POS
+        let spawn = if !region_spawns.is_empty() {
+            region_spawns[self.tanks.len() % region_spawns.len()]
         } else {
-            sector_spawns[self.tanks.len() % sector_spawns.len()]
+            self.map
+                .reachable_spawn_spots()
+                .iter()
+                .copied()
+                .find(|&p| region.bounds.contains_partition(p, arena::SIZE))
+                .unwrap_or_else(|| region.bounds.center())
         };
         self.spawn_tank_at(id, spawn);
         id
@@ -266,11 +271,15 @@ impl World {
 
     #[must_use]
     pub fn ghost_tank(&self, id: u32) -> Option<&Tank> {
-        self.ghost_tanks.get(&id).map(|(t, _)| t)
+        self.ghost_tanks
+            .values()
+            .find_map(|bucket| bucket.get(&id).map(|(t, _)| t))
     }
 
     pub fn ghost_tanks(&self) -> impl Iterator<Item = &Tank> {
-        self.ghost_tanks.values().map(|(t, _)| t)
+        self.ghost_tanks
+            .values()
+            .flat_map(|bucket| bucket.values().map(|(t, _)| t))
     }
 
     /// Exports an authoritative tank's full transfer state without removing it.
@@ -288,9 +297,12 @@ impl World {
         Some(tank.to_transfer_state(last_input))
     }
 
-    /// Imports a transferred tank into authoritative ownership, removing any matching ghost.
+    /// Imports a transferred tank into authoritative ownership, removing any matching ghost
+    /// across all neighbor-region buckets.
     pub fn import_tank(&mut self, state: &TankTransferState) {
-        self.ghost_tanks.remove(&state.id);
+        for bucket in self.ghost_tanks.values_mut() {
+            bucket.remove(&state.id);
+        }
         let tank = Tank::from_transfer_state(state);
         self.tanks.insert(state.id, tank);
         if let Some(input) = state.last_input {
@@ -301,72 +313,69 @@ impl World {
         }
     }
 
-    /// Inserts a single bridge ghost tank (e.g. immediately after handing off an authoritative tank)
-    /// so neighboring clients never see the tank blink out before the next `GhostSync`.
-    ///
-    /// Tanks already owned authoritatively by this world are skipped.
-    pub fn add_ghost_tank(&mut self, state: &TankTransferState) {
+    /// Inserts a single bridge ghost tank under `source_region` so local clients never see
+    /// a freshly handed-off tank vanish before the neighbor's next `GhostSync`.
+    pub fn add_ghost_tank(&mut self, source_region: RegionId, state: &TankTransferState) {
         if self.tanks.contains_key(&state.id) {
             return;
         }
-        self.ghost_tanks.insert(
+        self.ghost_tanks.entry(source_region).or_default().insert(
             state.id,
             (Tank::from_transfer_state(state), state.last_input),
         );
     }
 
-    /// Replaces the mirrored ghost set for a neighbor shard's overlap-zone tanks.
-    ///
-    /// Tanks already owned authoritatively by this world are skipped to prevent double simulation.
-    pub fn sync_ghosts(&mut self, ghosts: &[TankTransferState]) {
-        self.sync_ghosts_preserving(ghosts, &HashSet::new());
+    /// Replaces the mirrored ghost tank bucket for `source_region` without disturbing other neighbors.
+    pub fn sync_ghosts(&mut self, source_region: RegionId, ghosts: &[TankTransferState]) {
+        self.sync_ghosts_preserving(source_region, ghosts, &HashSet::new());
     }
 
-    /// Replaces the mirrored ghost set while retaining any existing ghost IDs in `preserve_ids`
-    /// that have not yet appeared in `ghosts` (protecting fresh handoff bridge ghosts against
-    /// stale in-flight `GhostSync` messages).
+    /// Replaces `source_region`'s ghost tank bucket while retaining any existing IDs in `preserve_ids`
+    /// that have not yet appeared in `ghosts`.
     pub fn sync_ghosts_preserving(
         &mut self,
+        source_region: RegionId,
         ghosts: &[TankTransferState],
         preserve_ids: &HashSet<u32>,
     ) {
-        self.ghost_tanks
-            .retain(|id, _| preserve_ids.contains(id) && !self.tanks.contains_key(id));
+        let bucket = self.ghost_tanks.entry(source_region).or_default();
+        bucket.retain(|id, _| preserve_ids.contains(id) && !self.tanks.contains_key(id));
         for state in ghosts {
             if self.tanks.contains_key(&state.id) {
                 continue;
             }
-            self.ghost_tanks.insert(
+            bucket.insert(
                 state.id,
                 (Tank::from_transfer_state(state), state.last_input),
             );
         }
+        if bucket.is_empty() {
+            self.ghost_tanks.remove(&source_region);
+        }
     }
 
-    /// Collects transfer states for all authoritative tanks currently inside overlap zone `Z`.
-    #[must_use]
-    pub fn tanks_in_overlap_zone(&self, owned_sector: SectorId) -> Vec<TankTransferState> {
-        self.tanks
-            .iter()
-            .filter(|(_, tank)| sector::should_replicate_ghost(owned_sector, tank.pos.x).is_some())
-            .map(|(id, tank)| tank.to_transfer_state(self.inputs.get(id).copied()))
-            .collect()
+    /// Removes all mirrored ghost tanks and bullets belonging to `region_id` (e.g. after takeover or merge).
+    pub fn clear_ghosts_from_region(&mut self, region_id: RegionId) {
+        self.ghost_tanks.remove(&region_id);
+        self.ghost_bullets.remove(&region_id);
     }
 
-    /// Extracts all bullets that crossed out of `owned_sectors` so they can be forwarded over TCP.
-    pub fn drain_bullets_for_other_sector(
+    /// Extracts all bullets that crossed out of `owned_regions` into another region in `regions`,
+    /// returning `(target_region_id, BulletTransfer)` pairs for TCP forwarding.
+    pub fn drain_bullets_for_other_regions(
         &mut self,
-        owned_sectors: &HashSet<SectorId>,
-    ) -> Vec<BulletTransfer> {
+        owned_regions: &HashSet<RegionId>,
+        regions: &[Region],
+    ) -> Vec<(RegionId, BulletTransfer)> {
         let mut forwarded = Vec::new();
         self.bullets.retain(|b| {
-            let bullet_sector = sector::sector_for_x(b.pos.x);
-            if !owned_sectors.contains(&bullet_sector) {
-                forwarded.push(b.to_transfer());
-                false
-            } else {
-                true
+            if let Some(target_region) = sector::region_for_pos(b.pos, regions)
+                && !owned_regions.contains(&target_region)
+            {
+                forwarded.push((target_region, b.to_transfer()));
+                return false;
             }
+            true
         });
         forwarded
     }
@@ -376,38 +385,49 @@ impl World {
         self.bullets.push(Bullet::from_transfer(transfer));
     }
 
-    /// Exports all authoritative bullets currently inside `sector` (for checkpointing).
+    /// Exports all authoritative bullets (for checkpointing).
     #[must_use]
     pub fn export_bullets(&self) -> Vec<BulletTransfer> {
         self.bullets.iter().map(Bullet::to_transfer).collect()
     }
 
-    /// Returns mirrored ghost bullets received from a neighbor shard.
+    /// Returns `true` if any ghost bullets are currently stored from any neighbor region.
     #[must_use]
-    pub fn ghost_bullets(&self) -> &[Bullet] {
-        &self.ghost_bullets
+    pub fn has_ghost_bullets(&self) -> bool {
+        self.ghost_bullets.values().any(|v| !v.is_empty())
     }
 
-    /// Replaces mirrored ghost bullets with the neighbor shard's overlap-zone bullets.
-    pub fn sync_ghost_bullets(&mut self, bullets: &[BulletTransfer]) {
-        self.ghost_bullets.clear();
-        for &transfer in bullets {
-            self.ghost_bullets.push(Bullet::from_transfer(transfer));
+    /// Iterates over all mirrored ghost bullets across all neighbor regions.
+    pub fn ghost_bullets(&self) -> impl Iterator<Item = &Bullet> {
+        self.ghost_bullets.values().flat_map(|v| v.iter())
+    }
+
+    /// Replaces `source_region`'s mirrored ghost bullets without disturbing other neighbors.
+    pub fn sync_ghost_bullets(&mut self, source_region: RegionId, bullets: &[BulletTransfer]) {
+        if bullets.is_empty() {
+            self.ghost_bullets.remove(&source_region);
+        } else {
+            self.ghost_bullets.insert(
+                source_region,
+                bullets.iter().copied().map(Bullet::from_transfer).collect(),
+            );
         }
     }
 
-    /// Adds a temporary ghost bullet (used when forwarding a bullet across the split inside `Z`
-    /// so it does not blink for a tick before the neighbor's next `GhostSync` arrives).
-    pub fn add_ghost_bullet(&mut self, transfer: BulletTransfer) {
-        self.ghost_bullets.push(Bullet::from_transfer(transfer));
+    /// Adds a temporary bridge ghost bullet under `source_region` so forwarded bullets do not blink.
+    pub fn add_ghost_bullet(&mut self, source_region: RegionId, transfer: BulletTransfer) {
+        self.ghost_bullets
+            .entry(source_region)
+            .or_default()
+            .push(Bullet::from_transfer(transfer));
     }
 
-    /// Collects transfer states for all authoritative bullets inside the outer ghost-visibility zone.
+    /// Collects transfer states for all authoritative bullets inside `target_region`'s ghost band.
     #[must_use]
-    pub fn bullets_in_overlap_zone(&self) -> Vec<BulletTransfer> {
+    pub fn bullets_for_neighbor_region(&self, target_region: &Region) -> Vec<BulletTransfer> {
         self.bullets
             .iter()
-            .filter(|b| sector::is_in_ghost_zone(b.pos.x))
+            .filter(|b| sector::is_in_ghost_zone_for_region(target_region, b.pos))
             .map(Bullet::to_transfer)
             .collect()
     }
@@ -504,12 +524,14 @@ impl World {
         }
 
         // Simulate mirrored ghost tanks locally between TCP sync packets for smooth motion.
-        for (ghost, input) in self.ghost_tanks.values_mut() {
-            let (move_dir, aim_world) = match input {
-                Some(frame) => (frame.move_dir, Some(frame.aim_world)),
-                None => (Vec2::ZERO, None),
-            };
-            ghost.update(move_dir, aim_world, map, dt);
+        for bucket in self.ghost_tanks.values_mut() {
+            for (ghost, input) in bucket.values_mut() {
+                let (move_dir, aim_world) = match input {
+                    Some(frame) => (frame.move_dir, Some(frame.aim_world)),
+                    None => (Vec2::ZERO, None),
+                };
+                ghost.update(move_dir, aim_world, map, dt);
+            }
         }
 
         self.step_bullets(dt);
@@ -540,14 +562,15 @@ impl World {
         }
     }
 
-    /// Builds a [`ServerSnapshot`] merging authoritative tanks and overlap-zone ghosts.
+    /// Builds a [`ServerSnapshot`] merging authoritative tanks and multi-neighbor ghosts.
     #[must_use]
     pub fn snapshot(&self) -> ServerSnapshot {
-        let mut merged: BTreeMap<u32, _> = self
-            .ghost_tanks
-            .iter()
-            .map(|(id, (tank, _))| (*id, tank.to_snapshot()))
-            .collect();
+        let mut merged: BTreeMap<u32, _> = BTreeMap::new();
+        for bucket in self.ghost_tanks.values() {
+            for (id, (tank, _)) in bucket {
+                merged.insert(*id, tank.to_snapshot());
+            }
+        }
         for (id, tank) in &self.tanks {
             merged.insert(*id, tank.to_snapshot());
         }
@@ -558,7 +581,7 @@ impl World {
             bullets: self
                 .bullets
                 .iter()
-                .chain(self.ghost_bullets.iter())
+                .chain(self.ghost_bullets())
                 .map(Bullet::to_snapshot)
                 .collect(),
             impacts: self.impacts.iter().map(Impact::to_snapshot).collect(),
@@ -621,22 +644,25 @@ impl World {
         });
 
         // Advance mirrored ghost bullets smoothly between TCP syncs without applying damage.
-        self.ghost_bullets.retain_mut(|b| {
-            b.ttl -= dt;
-            if b.ttl <= 0.0 {
-                return false;
-            }
-            let travel = b.vel * dt;
-            let steps = (travel.length() / bullet::RADIUS).ceil().max(1.0) as usize;
-            let step_vec = travel / steps as f32;
-            for _ in 0..steps {
-                b.pos += step_vec;
-                if map.intersects_circle(b.pos, bullet::RADIUS) {
+        for bucket in self.ghost_bullets.values_mut() {
+            bucket.retain_mut(|b| {
+                b.ttl -= dt;
+                if b.ttl <= 0.0 {
                     return false;
                 }
-            }
-            true
-        });
+                let travel = b.vel * dt;
+                let steps = (travel.length() / bullet::RADIUS).ceil().max(1.0) as usize;
+                let step_vec = travel / steps as f32;
+                for _ in 0..steps {
+                    b.pos += step_vec;
+                    if map.intersects_circle(b.pos, bullet::RADIUS) {
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+        self.ghost_bullets.retain(|_, v| !v.is_empty());
 
         self.impacts.retain_mut(|i| {
             i.ttl -= dt;
@@ -781,8 +807,9 @@ mod tests {
         world.set_tank_name(ids[1], "   ");
         assert_eq!(world.tank(ids[1]).unwrap().name, format!("Tank-{}", ids[1]));
 
-        let a_id = world.spawn_tank_in_sector(SectorId::SectorA);
-        let b_id = world.spawn_tank_in_sector(SectorId::SectorB);
+        let [region_a, region_b] = sector::default_two_regions();
+        let a_id = world.spawn_tank_in_region(&region_a);
+        let b_id = world.spawn_tank_in_region(&region_b);
         assert!(world.tank(a_id).unwrap().pos.x < arena::SECTOR_SPLIT_X);
         assert!(world.tank(b_id).unwrap().pos.x >= arena::SECTOR_SPLIT_X);
     }
@@ -895,6 +922,7 @@ mod tests {
     #[test]
     fn ghost_bullets_in_overlap_zone_merge_into_snapshot_and_advance_without_damage() {
         let mut world = World::new();
+        let [_, region_b] = sector::default_two_regions();
         let target_id = world.spawn_tank_at(1, vec2(960.0, 700.0)).id;
         world.bullets.push(Bullet {
             owner_id: 2,
@@ -909,48 +937,61 @@ mod tests {
             ttl: 1.0,
         });
 
-        let overlap = world.bullets_in_overlap_zone();
+        let overlap = world.bullets_for_neighbor_region(&region_b);
         assert_eq!(overlap.len(), 1);
         assert_eq!(overlap[0].pos, vec2(950.0, 500.0));
 
         // Ghost bullet aimed straight at tank #1 moves and appears in snapshot without damaging.
-        world.sync_ghost_bullets(&[BulletTransfer {
-            owner_id: 99,
-            pos: vec2(920.0, 700.0),
-            vel: vec2(750.0, 0.0),
-            ttl: 1.0,
-        }]);
+        world.sync_ghost_bullets(
+            2,
+            &[BulletTransfer {
+                owner_id: 99,
+                pos: vec2(920.0, 700.0),
+                vel: vec2(750.0, 0.0),
+                ttl: 1.0,
+            }],
+        );
         assert_eq!(world.snapshot().bullets.len(), 3);
 
         world.step(1.0 / 30.0);
         assert_eq!(world.tank(target_id).unwrap().hp, tank::MAX_HP);
-        assert!(world.ghost_bullets()[0].pos.x > 920.0);
+        assert!(world.ghost_bullets().next().unwrap().pos.x > 920.0);
     }
 
     #[test]
-    fn bridge_ghost_tank_survives_stale_sync_and_updates_when_confirmed() {
+    fn bridge_ghost_tank_survives_stale_sync_and_multi_source_ghosts_do_not_overwrite() {
         let mut world = World::new();
-        let tank_id = world.spawn_tank_at(42, vec2(1260.0, 700.0)).id;
-        let bridge = world.export_tank(tank_id).unwrap();
-        assert!(world.tank(tank_id).is_none());
+        let tank_a = world.spawn_tank_at(42, vec2(1260.0, 700.0)).id;
+        let bridge = world.export_tank(tank_a).unwrap();
+        assert!(world.tank(tank_a).is_none());
 
-        world.add_ghost_tank(&bridge);
-        assert!(world.ghost_tank(tank_id).is_some());
+        world.add_ghost_tank(2, &bridge);
+        assert!(world.ghost_tank(tank_a).is_some());
 
-        // Stale empty sync while tank is protected preserves the bridge ghost.
+        // Ghost from a third region (#3) coexists independently without overwriting #2's ghosts!
+        let mut tank_c = bridge.clone();
+        tank_c.id = 99;
+        tank_c.pos = vec2(900.0, 900.0);
+        world.sync_ghosts(3, &[tank_c]);
+        assert!(world.ghost_tank(42).is_some());
+        assert!(world.ghost_tank(99).is_some());
+
+        // Stale empty sync for region #2 preserves protected bridge ghost #42 AND keeps region #3's #99.
         let mut preserve = HashSet::new();
-        preserve.insert(tank_id);
-        world.sync_ghosts_preserving(&[], &preserve);
-        assert_eq!(world.ghost_tank(tank_id).unwrap().pos.x, 1260.0);
+        preserve.insert(42);
+        world.sync_ghosts_preserving(2, &[], &preserve);
+        assert_eq!(world.ghost_tank(42).unwrap().pos.x, 1260.0);
+        assert!(world.ghost_tank(99).is_some());
 
-        // Once the new owner confirms the tank at an updated position, it replaces cleanly.
+        // Once region #2 confirms #42 at an updated position, it replaces cleanly.
         let mut updated = bridge.clone();
         updated.pos.x = 1280.0;
-        world.sync_ghosts_preserving(&[updated], &preserve);
-        assert_eq!(world.ghost_tank(tank_id).unwrap().pos.x, 1280.0);
+        world.sync_ghosts_preserving(2, &[updated], &preserve);
+        assert_eq!(world.ghost_tank(42).unwrap().pos.x, 1280.0);
 
-        // Without protection, an empty sync clears the ghost.
-        world.sync_ghosts(&[]);
-        assert!(world.ghost_tank(tank_id).is_none());
+        // Clearing region #2 leaves region #3 untouched.
+        world.sync_ghosts(2, &[]);
+        assert!(world.ghost_tank(42).is_none());
+        assert!(world.ghost_tank(99).is_some());
     }
 }

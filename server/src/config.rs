@@ -1,6 +1,6 @@
 //! Centralized network, discovery, and simulation tick constants for the shard server.
 
-use protocol::{NodeId, NodeRole, SectorId};
+use protocol::{DEFAULT_REGION_A, DEFAULT_REGION_B, NodeId, NodeRole, RegionId};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 
 /// UDP socket and authoritative tick-loop settings.
@@ -34,7 +34,8 @@ pub mod discovery {
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub node_id: NodeId,
-    pub sector: SectorId,
+    /// Initial region ID (`1`/`2` for classic vertical split, or `0` for Standby).
+    pub initial_region: RegionId,
     pub role: NodeRole,
     pub udp_bind_addr: SocketAddr,
     pub tcp_bind_addr: SocketAddr,
@@ -46,7 +47,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             node_id: 1,
-            sector: SectorId::SectorA,
+            initial_region: DEFAULT_REGION_A,
             role: NodeRole::Worker,
             udp_bind_addr: net::BIND_ADDR
                 .parse()
@@ -89,9 +90,12 @@ impl ServerConfig {
                         .parse()
                         .map_err(|e| format!("Invalid --id '{val}': {e}"))?;
                 }
-                "--sector" => {
-                    let val = next_arg(args, &mut i, "--sector")?;
-                    cfg.sector = parse_sector(val)?;
+                "--sector" | "--region" => {
+                    let val = next_arg(args, &mut i, "--sector/--region")?;
+                    cfg.initial_region = parse_initial_region(val)?;
+                }
+                "--standby" => {
+                    cfg.initial_region = 0;
                 }
                 "--udp" => {
                     let val = next_arg(args, &mut i, "--udp")?;
@@ -137,11 +141,14 @@ fn next_arg<'a>(args: &'a [String], index: &mut usize, flag: &str) -> Result<&'a
         .ok_or_else(|| format!("Missing value for {flag}"))
 }
 
-fn parse_sector(raw: &str) -> Result<SectorId, String> {
+fn parse_initial_region(raw: &str) -> Result<RegionId, String> {
     match raw.to_ascii_lowercase().as_str() {
-        "a" | "sectora" | "sector_a" | "1" => Ok(SectorId::SectorA),
-        "b" | "sectorb" | "sector_b" | "2" => Ok(SectorId::SectorB),
-        _ => Err(format!("Invalid --sector '{raw}', expected 'a' or 'b'")),
+        "a" | "sectora" | "sector_a" | "1" => Ok(DEFAULT_REGION_A),
+        "b" | "sectorb" | "sector_b" | "2" => Ok(DEFAULT_REGION_B),
+        "standby" | "none" | "0" => Ok(0),
+        other => other
+            .parse::<RegionId>()
+            .map_err(|_| format!("Invalid --sector/--region '{raw}', expected 'a', 'b', 'standby', or numeric region ID")),
     }
 }
 
@@ -193,7 +200,7 @@ mod tests {
 
         let cfg = ServerConfig::parse_args(&args).expect("args should parse");
         assert_eq!(cfg.node_id, 42);
-        assert_eq!(cfg.sector, SectorId::SectorB);
+        assert_eq!(cfg.initial_region, DEFAULT_REGION_B);
         assert_eq!(cfg.role, NodeRole::Matchmaster);
         assert_eq!(cfg.udp_bind_addr, "127.0.0.1:9100".parse().unwrap());
         assert_eq!(cfg.tcp_bind_addr, "127.0.0.1:9200".parse().unwrap());

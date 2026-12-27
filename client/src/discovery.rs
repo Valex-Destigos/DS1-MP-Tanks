@@ -1,7 +1,7 @@
 //! Client-side UDP multicast discovery probe for locating active shard workers.
 
 use crate::config::net;
-use protocol::{ClusterNodeInfo, DiscoveryPacket, DiscoveryRequester, NodeId, SectorId};
+use protocol::{ClusterNodeInfo, DEFAULT_REGION_A, DiscoveryPacket, DiscoveryRequester, NodeId};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::BTreeMap;
 use std::io;
@@ -64,12 +64,13 @@ pub fn discover_shards(
     Ok(discovered.into_values().collect())
 }
 
-/// Chooses the preferred entry shard from discovered nodes (preferring `SectorA`).
+/// Chooses the preferred entry shard from discovered nodes (preferring `DEFAULT_REGION_A`, then lowest active region).
 #[must_use]
 pub fn select_initial_shard(nodes: &[ClusterNodeInfo]) -> Option<&ClusterNodeInfo> {
     nodes
         .iter()
-        .find(|n| n.sector == SectorId::SectorA)
+        .find(|n| n.initial_region == DEFAULT_REGION_A)
+        .or_else(|| nodes.iter().find(|n| n.initial_region != 0))
         .or_else(|| nodes.first())
 }
 
@@ -90,13 +91,13 @@ fn collect_nodes(packet: DiscoveryPacket, out: &mut BTreeMap<NodeId, ClusterNode
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::NodeRole;
+    use protocol::{DEFAULT_REGION_B, NodeRole, RegionId};
 
-    fn node(id: NodeId, sector: SectorId, port: u16) -> ClusterNodeInfo {
+    fn node(id: NodeId, initial_region: RegionId, port: u16) -> ClusterNodeInfo {
         ClusterNodeInfo {
             node_id: id,
             role: NodeRole::Worker,
-            sector,
+            initial_region,
             udp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
             tcp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port + 1000)),
             verifying_key: [0u8; 32],
@@ -104,9 +105,9 @@ mod tests {
     }
 
     #[test]
-    fn select_initial_shard_prefers_sector_a() {
-        let b = node(2, SectorId::SectorB, 25566);
-        let a = node(1, SectorId::SectorA, 25565);
+    fn select_initial_shard_prefers_default_region_a() {
+        let b = node(2, DEFAULT_REGION_B, 25566);
+        let a = node(1, DEFAULT_REGION_A, 25565);
 
         assert_eq!(select_initial_shard(&[b.clone(), a.clone()]), Some(&a));
         assert_eq!(select_initial_shard(std::slice::from_ref(&b)), Some(&b));

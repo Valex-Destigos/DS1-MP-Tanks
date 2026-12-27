@@ -3,7 +3,7 @@
 use crate::config::net;
 use protocol::{
     BulletSnapshot, DebugShardSnapshot, ImpactSnapshot, NodeId, NodeRole, PowerUpSnapshot,
-    SectorId, TankSnapshot,
+    RegionId, TankSnapshot,
 };
 use simulation::WorldMap;
 use simulation::config::arena;
@@ -238,13 +238,13 @@ impl DebugClusterState {
         out
     }
 
-    /// Returns the owning node ID currently serving `sector` among online shards, if any.
+    /// Returns the owning node ID currently serving `region_id` among online shards, if any.
     #[must_use]
-    pub fn online_owner_of(&self, sector: SectorId, now: Instant) -> Option<NodeId> {
+    pub fn online_owner_of(&self, region_id: RegionId, now: Instant) -> Option<NodeId> {
         self.shards
             .values()
             .filter(|obs| !obs.is_stale(now))
-            .find(|obs| obs.snapshot.owned_sectors.contains(&sector))
+            .find(|obs| obs.snapshot.owned_regions.iter().any(|r| r.id == region_id))
             .map(|obs| obs.snapshot.node_id)
     }
 }
@@ -253,19 +253,26 @@ impl DebugClusterState {
 mod tests {
     use super::*;
     use glam::Vec2;
+    use protocol::{DEFAULT_REGION_A, DEFAULT_REGION_B, Rect, Region};
 
     fn sample_snap(
         node_id: NodeId,
         role: NodeRole,
-        sector: SectorId,
+        region_id: RegionId,
         tank_id: u32,
         seq: u64,
     ) -> DebugShardSnapshot {
+        let bounds = if region_id == DEFAULT_REGION_A {
+            Rect::new(0.0, 0.0, 1000.0, 1400.0)
+        } else {
+            Rect::new(1000.0, 0.0, 1000.0, 1400.0)
+        };
         DebugShardSnapshot {
             node_id,
             role,
-            owned_sectors: vec![sector],
+            owned_regions: vec![Region::new(region_id, bounds)],
             leader_id: Some(1),
+            topology_epoch: 1,
             assignments: Vec::new(),
             tick: 100,
             last_committed_event_seq: seq,
@@ -298,19 +305,19 @@ mod tests {
         let t0 = Instant::now();
 
         state.apply_snapshot(
-            sample_snap(1, NodeRole::Matchmaster, SectorId::SectorA, 10, 5),
+            sample_snap(1, NodeRole::Matchmaster, DEFAULT_REGION_A, 10, 5),
             t0,
         );
         state.apply_snapshot(
-            sample_snap(2, NodeRole::Worker, SectorId::SectorB, 20, 7),
+            sample_snap(2, NodeRole::Worker, DEFAULT_REGION_B, 20, 7),
             t0,
         );
 
         assert_eq!(state.active_leader(t0), Some(1));
         assert_eq!(state.max_committed_seq(t0), 7);
         assert_eq!(state.authoritative_tanks(t0).len(), 2);
-        assert_eq!(state.online_owner_of(SectorId::SectorA, t0), Some(1));
-        assert_eq!(state.online_owner_of(SectorId::SectorB, t0), Some(2));
+        assert_eq!(state.online_owner_of(DEFAULT_REGION_A, t0), Some(1));
+        assert_eq!(state.online_owner_of(DEFAULT_REGION_B, t0), Some(2));
         assert_eq!(state.merged_scores(t0), vec![(20, 2), (10, 1)]);
 
         // Focus filter narrows to a single shard.
@@ -323,12 +330,12 @@ mod tests {
         state.options.focus_node = None;
         let t_later = t0 + Duration::from_secs_f32(net::SHARD_STALE_SECS + 0.2);
         state.apply_snapshot(
-            sample_snap(1, NodeRole::Matchmaster, SectorId::SectorA, 10, 8),
+            sample_snap(1, NodeRole::Matchmaster, DEFAULT_REGION_A, 10, 8),
             t_later,
         );
         assert!(!state.shards[&1].is_stale(t_later));
         assert!(state.shards[&2].is_stale(t_later));
         assert_eq!(state.authoritative_tanks(t_later).len(), 1);
-        assert_eq!(state.online_owner_of(SectorId::SectorB, t_later), None);
+        assert_eq!(state.online_owner_of(DEFAULT_REGION_B, t_later), None);
     }
 }

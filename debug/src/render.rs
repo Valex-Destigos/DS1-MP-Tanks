@@ -3,7 +3,7 @@
 use crate::config::{palette, view};
 use crate::state::DebugClusterState;
 use macroquad::prelude::*;
-use protocol::{NodeId, NodeRole, PowerUpKind, SectorId, TankSnapshot};
+use protocol::{DEFAULT_REGION_A, DEFAULT_REGION_B, NodeId, NodeRole, PowerUpKind, TankSnapshot};
 use simulation::config::{arena, bullet, powerup, tank};
 use std::time::Instant;
 
@@ -157,14 +157,14 @@ fn draw_zones(state: &DebugClusterState, now: Instant) {
     }
 
     let owner_a = state
-        .online_owner_of(SectorId::SectorA, now)
+        .online_owner_of(DEFAULT_REGION_A, now)
         .map_or_else(|| "UNASSIGNED".to_owned(), |id| format!("Node #{id}"));
     let owner_b = state
-        .online_owner_of(SectorId::SectorB, now)
+        .online_owner_of(DEFAULT_REGION_B, now)
         .map_or_else(|| "UNASSIGNED".to_owned(), |id| format!("Node #{id}"));
 
     draw_text(
-        format!("SECTOR A ({owner_a})"),
+        format!("REGION #1 ({owner_a})"),
         arena::BORDER_THICKNESS + 24.0,
         top + 42.0,
         34.0,
@@ -178,7 +178,7 @@ fn draw_zones(state: &DebugClusterState, now: Instant) {
         Color::from_rgba(160, 225, 255, 200),
     );
     draw_text(
-        format!("SECTOR B ({owner_b})"),
+        format!("REGION #2 ({owner_b})"),
         arena::HANDOFF_MAX_X + 36.0,
         top + 42.0,
         34.0,
@@ -487,15 +487,19 @@ fn draw_telemetry_panel(state: &DebugClusterState, x: f32, width: f32, height: f
         draw_text(status_tag, px + card_w - 66.0, cy, 16.0, status_color);
         cy += 19.0;
 
-        let sectors: Vec<&str> = snap.owned_sectors.iter().map(|s| s.as_str()).collect();
-        let sectors_str = if sectors.is_empty() {
+        let regions: Vec<String> = snap
+            .owned_regions
+            .iter()
+            .map(|r| format!("#{}", r.id))
+            .collect();
+        let regions_str = if regions.is_empty() {
             "STANDBY".to_owned()
         } else {
-            sectors.join(",")
+            regions.join(",")
         };
         draw_text(
             format!(
-                "Sectors: {sectors_str} | Tick: {} | Seq: {}",
+                "Regions: {regions_str} | Tick: {} | Seq: {}",
                 snap.tick, snap.last_committed_event_seq
             ),
             cx,

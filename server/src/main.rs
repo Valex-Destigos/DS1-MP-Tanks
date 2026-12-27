@@ -29,7 +29,7 @@ async fn main() -> io::Result<()> {
     let placeholder = ClusterNodeInfo {
         node_id: cfg.node_id,
         role: cfg.role,
-        sector: cfg.sector,
+        initial_region: cfg.initial_region,
         udp_addr: resolve_advertised_addr(cfg.udp_bind_addr, cfg.advertise_ip),
         tcp_addr: resolve_advertised_addr(cfg.tcp_bind_addr, cfg.advertise_ip),
         verifying_key: identity.verifying_key_bytes(),
@@ -67,9 +67,9 @@ async fn main() -> io::Result<()> {
     .await?;
 
     println!(
-        "Node #{} (sector {}) announcing on multicast {} (udp {}, tcp {})",
+        "Node #{} (region #{}) announcing on multicast {} (udp {}, tcp {})",
         self_info.node_id,
-        self_info.sector.as_str(),
+        self_info.initial_region,
         cfg.multicast_addr,
         self_info.udp_addr,
         self_info.tcp_addr,

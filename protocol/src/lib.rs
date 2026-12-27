@@ -30,41 +30,178 @@ pub const DEFAULT_MULTICAST_PORT: u16 = 9000;
 /// Globally unique numeric identifier for a cluster server node (used for Bully priority).
 pub type NodeId = u64;
 
-/// Logical spatial partition of the arena owned by a shard worker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
-pub enum SectorId {
-    SectorA,
-    SectorB,
+/// Numeric identifier for a dynamic 2D rectangular spatial region of the arena.
+pub type RegionId = u32;
+
+/// Default startup Region IDs when initializing the classic 2-shard vertical split.
+pub const DEFAULT_REGION_A: RegionId = 1;
+pub const DEFAULT_REGION_B: RegionId = 2;
+
+/// Axis along which a 2D rectangular region can be split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub enum SplitAxis {
+    X,
+    Y,
 }
 
-impl SectorId {
-    /// Returns the neighboring sector across the split boundary.
+/// Axis-aligned 2D rectangle representing a spatial region's authoritative bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    /// Creates a new axis-aligned rectangle from top-left `(x, y)` and extent `(w, h)`.
     #[must_use]
-    pub const fn other(self) -> Self {
-        match self {
-            Self::SectorA => Self::SectorB,
-            Self::SectorB => Self::SectorA,
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    #[must_use]
+    pub const fn min_x(self) -> f32 {
+        self.x
+    }
+
+    #[must_use]
+    pub fn max_x(self) -> f32 {
+        self.x + self.w
+    }
+
+    #[must_use]
+    pub const fn min_y(self) -> f32 {
+        self.y
+    }
+
+    #[must_use]
+    pub fn max_y(self) -> f32 {
+        self.y + self.h
+    }
+
+    #[must_use]
+    pub fn center(self) -> Vec2 {
+        Vec2::new(self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+
+    /// Inclusive containment check used for inflated visibility/handoff bands and clamping.
+    #[must_use]
+    pub fn contains_inclusive(self, pos: Vec2) -> bool {
+        pos.x >= self.x && pos.x <= self.max_x() && pos.y >= self.y && pos.y <= self.max_y()
+    }
+
+    /// Half-open containment `[min_x, max_x) x [min_y, max_y)` (inclusive on arena outer edges
+    /// when caller passes `arena_size`) so adjacent regions partition 2D space without overlap.
+    #[must_use]
+    pub fn contains_partition(self, pos: Vec2, arena_size: Vec2) -> bool {
+        let eps = 1e-3;
+        let x_ok = pos.x >= self.x
+            && (pos.x < self.max_x()
+                || (self.max_x() >= arena_size.x - eps && pos.x <= self.max_x()));
+        let y_ok = pos.y >= self.y
+            && (pos.y < self.max_y()
+                || (self.max_y() >= arena_size.y - eps && pos.y <= self.max_y()));
+        x_ok && y_ok
+    }
+
+    /// Returns this rectangle expanded uniformly on all 4 sides by `margin`.
+    #[must_use]
+    pub fn inflated(self, margin: f32) -> Self {
+        Self {
+            x: self.x - margin,
+            y: self.y - margin,
+            w: self.w + 2.0 * margin,
+            h: self.h + 2.0 * margin,
         }
     }
 
-    /// Returns a compact human-readable label for logs and HUD display.
+    /// Returns `true` if two rectangles overlap with positive area (or touch on an edge).
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SectorA => "A",
-            Self::SectorB => "B",
+    pub fn overlaps_inclusive(self, other: Self) -> bool {
+        self.x <= other.max_x()
+            && self.max_x() >= other.x
+            && self.y <= other.max_y()
+            && self.max_y() >= other.y
+    }
+
+    /// Splits this rectangle along `axis` at `coord`, returning `(first_half, second_half)` if
+    /// both halves have extent at least `min_extent` along `axis`.
+    #[must_use]
+    pub fn split_along(self, axis: SplitAxis, coord: f32, min_extent: f32) -> Option<(Self, Self)> {
+        match axis {
+            SplitAxis::X => {
+                let left_w = coord - self.x;
+                let right_w = self.max_x() - coord;
+                if left_w < min_extent || right_w < min_extent {
+                    return None;
+                }
+                Some((
+                    Self::new(self.x, self.y, left_w, self.h),
+                    Self::new(coord, self.y, right_w, self.h),
+                ))
+            }
+            SplitAxis::Y => {
+                let top_h = coord - self.y;
+                let bot_h = self.max_y() - coord;
+                if top_h < min_extent || bot_h < min_extent {
+                    return None;
+                }
+                Some((
+                    Self::new(self.x, self.y, self.w, top_h),
+                    Self::new(self.x, coord, self.w, bot_h),
+                ))
+            }
         }
     }
 
-    /// Maps an X coordinate to the owning sector relative to `split_x`.
+    /// Returns the merged bounding rectangle if `self` and `other` share a complete matching
+    /// horizontal or vertical edge (so their union is an exact rectangle with no gaps).
     #[must_use]
-    pub fn from_x(x: f32, split_x: f32) -> Self {
-        if x < split_x {
-            Self::SectorA
-        } else {
-            Self::SectorB
+    pub fn merge_with(self, other: Self) -> Option<Self> {
+        const EPS: f32 = 1e-3;
+        // Shared vertical edge: identical Y span, touching X boundary.
+        if (self.y - other.y).abs() <= EPS && (self.h - other.h).abs() <= EPS {
+            if (self.max_x() - other.x).abs() <= EPS {
+                return Some(Self::new(self.x, self.y, self.w + other.w, self.h));
+            }
+            if (other.max_x() - self.x).abs() <= EPS {
+                return Some(Self::new(other.x, self.y, self.w + other.w, self.h));
+            }
         }
+        // Shared horizontal edge: identical X span, touching Y boundary.
+        if (self.x - other.x).abs() <= EPS && (self.w - other.w).abs() <= EPS {
+            if (self.max_y() - other.y).abs() <= EPS {
+                return Some(Self::new(self.x, self.y, self.w, self.h + other.h));
+            }
+            if (other.max_y() - self.y).abs() <= EPS {
+                return Some(Self::new(self.x, other.y, self.w, self.h + other.h));
+            }
+        }
+        None
     }
+}
+
+/// Dynamic 2D rectangular spatial partition of the arena owned by a shard worker.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Region {
+    pub id: RegionId,
+    pub bounds: Rect,
+}
+
+impl Region {
+    #[must_use]
+    pub const fn new(id: RegionId, bounds: Rect) -> Self {
+        Self { id, bounds }
+    }
+}
+
+/// Wire representation of a region's primary and optional backup node assignment.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct RegionAssignment {
+    pub region: Region,
+    pub primary: NodeId,
+    pub backup: Option<NodeId>,
 }
 
 /// Active coordination role played by a cluster node.
@@ -134,7 +271,7 @@ impl<'de> Deserialize<'de> for SignatureBytes {
 pub struct ClusterNodeInfo {
     pub node_id: NodeId,
     pub role: NodeRole,
-    pub sector: SectorId,
+    pub initial_region: RegionId,
     pub udp_addr: SocketAddr,
     pub tcp_addr: SocketAddr,
     pub verifying_key: [u8; 32],
@@ -185,12 +322,12 @@ pub enum Packet {
     ServerSnap(ServerSnapshot),
     AssignTank {
         tank_id: u32,
-        sector: SectorId,
+        region_id: RegionId,
     },
     RedirectShard {
         tank_id: u32,
         new_udp_addr: SocketAddr,
-        sector: SectorId,
+        region_id: RegionId,
     },
     ResumeTank {
         tank_id: u32,
@@ -207,9 +344,10 @@ pub enum Packet {
 pub struct DebugShardSnapshot {
     pub node_id: NodeId,
     pub role: NodeRole,
-    pub owned_sectors: Vec<SectorId>,
+    pub owned_regions: Vec<Region>,
     pub leader_id: Option<NodeId>,
-    pub assignments: Vec<SectorAssignmentInfo>,
+    pub topology_epoch: u64,
+    pub assignments: Vec<RegionAssignment>,
     pub tick: u64,
     pub last_committed_event_seq: u64,
     pub udp_addr: SocketAddr,
@@ -253,10 +391,10 @@ pub struct BulletTransfer {
     pub ttl: f32,
 }
 
-/// Compact authoritative sector state mirrored to a backup neighbor for crash recovery.
+/// Compact authoritative region state mirrored to a backup neighbor for crash recovery.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub struct SectorCheckpoint {
-    pub sector: SectorId,
+pub struct RegionCheckpoint {
+    pub region_id: RegionId,
     pub tick: u64,
     pub tanks: Vec<TankTransferState>,
     pub bullets: Vec<BulletTransfer>,
@@ -264,31 +402,23 @@ pub struct SectorCheckpoint {
     pub last_committed_event_seq: u64,
 }
 
-/// Wire representation of a sector's primary and optional backup node assignment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct SectorAssignmentInfo {
-    pub sector: SectorId,
-    pub primary: NodeId,
-    pub backup: Option<NodeId>,
-}
-
 /// Control and replication messages exchanged over length-prefixed TCP ShardMesh streams.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub enum ShardMeshMessage {
     Hello(ClusterNodeInfo),
     GhostSync {
-        source_sector: SectorId,
+        source_region: RegionId,
         ghosts: Vec<TankTransferState>,
         ghost_bullets: Vec<BulletTransfer>,
     },
     HandoffTransfer {
         tank: TankTransferState,
         client_udp_addr: SocketAddr,
-        target_sector: SectorId,
+        target_region: RegionId,
     },
     HandoffAck {
         tank_id: u32,
-        target_sector: SectorId,
+        target_region: RegionId,
         target_udp_addr: SocketAddr,
     },
     BulletTransfer(BulletTransfer),
@@ -300,14 +430,15 @@ pub enum ShardMeshMessage {
         from: NodeId,
         seq: u64,
     },
-    StateCheckpoint(SectorCheckpoint),
+    StateCheckpoint(RegionCheckpoint),
     TopologyUpdate {
         leader_id: NodeId,
-        assignments: Vec<SectorAssignmentInfo>,
+        topology_epoch: u64,
+        assignments: Vec<RegionAssignment>,
         powerups: Vec<PowerUpSnapshot>,
     },
-    TakeoverSector {
-        sector: SectorId,
+    TakeoverRegion {
+        region: Region,
         crashed_node: NodeId,
     },
     Election {
@@ -583,16 +714,20 @@ mod tests {
             Packet::ServerSnap(server_snap),
             Packet::AssignTank {
                 tank_id: 420,
-                sector: SectorId::SectorA,
+                region_id: DEFAULT_REGION_A,
             },
             Packet::DebugSubscribe,
             Packet::DebugShardSnap(Box::new(DebugShardSnapshot {
                 node_id: 1,
                 role: NodeRole::Matchmaster,
-                owned_sectors: vec![SectorId::SectorA],
+                owned_regions: vec![Region::new(
+                    DEFAULT_REGION_A,
+                    Rect::new(0.0, 0.0, 1000.0, 1400.0),
+                )],
                 leader_id: Some(1),
-                assignments: vec![SectorAssignmentInfo {
-                    sector: SectorId::SectorA,
+                topology_epoch: 1,
+                assignments: vec![RegionAssignment {
+                    region: Region::new(DEFAULT_REGION_A, Rect::new(0.0, 0.0, 1000.0, 1400.0)),
                     primary: 1,
                     backup: Some(2),
                 }],
@@ -629,11 +764,11 @@ mod tests {
     }
 
     #[test]
-    fn test_discovery_serde_and_sector_helpers() {
+    fn test_discovery_serde_and_region_rect_helpers() {
         let node = ClusterNodeInfo {
             node_id: 7,
             role: NodeRole::Matchmaster,
-            sector: SectorId::SectorA,
+            initial_region: DEFAULT_REGION_A,
             udp_addr: "192.168.1.10:25565".parse().unwrap(),
             tcp_addr: "192.168.1.10:26565".parse().unwrap(),
             verifying_key: [1u8; 32],
@@ -658,10 +793,12 @@ mod tests {
             assert_eq!(pkt, decoded);
         }
 
-        assert_eq!(SectorId::SectorA.other(), SectorId::SectorB);
-        assert_eq!(SectorId::SectorB.other(), SectorId::SectorA);
-        assert_eq!(SectorId::from_x(999.0, 1000.0), SectorId::SectorA);
-        assert_eq!(SectorId::from_x(1000.0, 1000.0), SectorId::SectorB);
+        let arena = Rect::new(0.0, 0.0, 2000.0, 1400.0);
+        let (left, right) = arena.split_along(SplitAxis::X, 1000.0, 480.0).unwrap();
+        assert_eq!(left, Rect::new(0.0, 0.0, 1000.0, 1400.0));
+        assert_eq!(right, Rect::new(1000.0, 0.0, 1000.0, 1400.0));
+        assert_eq!(left.merge_with(right), Some(arena));
+        assert!(arena.split_along(SplitAxis::X, 200.0, 480.0).is_none());
     }
 
     #[test]
@@ -679,7 +816,7 @@ mod tests {
         let redirect = Packet::RedirectShard {
             tank_id: 99,
             new_udp_addr: addr,
-            sector: SectorId::SectorB,
+            region_id: DEFAULT_REGION_B,
         };
         let bytes = serialize_packet(&redirect).unwrap();
         assert_eq!(deserialize_packet(&bytes).unwrap(), redirect);
@@ -712,17 +849,18 @@ mod tests {
             }),
         };
 
+        let region_a = Region::new(DEFAULT_REGION_A, Rect::new(0.0, 0.0, 1000.0, 1400.0));
         let messages = vec![
             ShardMeshMessage::Hello(ClusterNodeInfo {
                 node_id: 1,
                 role: NodeRole::Worker,
-                sector: SectorId::SectorA,
+                initial_region: DEFAULT_REGION_A,
                 udp_addr: addr,
                 tcp_addr: "127.0.0.1:26566".parse().unwrap(),
                 verifying_key: [2u8; 32],
             }),
             ShardMeshMessage::GhostSync {
-                source_sector: SectorId::SectorA,
+                source_region: DEFAULT_REGION_A,
                 ghosts: vec![transfer.clone()],
                 ghost_bullets: vec![BulletTransfer {
                     owner_id: 99,
@@ -734,11 +872,11 @@ mod tests {
             ShardMeshMessage::HandoffTransfer {
                 tank: transfer,
                 client_udp_addr: "127.0.0.1:41000".parse().unwrap(),
-                target_sector: SectorId::SectorB,
+                target_region: DEFAULT_REGION_B,
             },
             ShardMeshMessage::HandoffAck {
                 tank_id: 99,
-                target_sector: SectorId::SectorB,
+                target_region: DEFAULT_REGION_B,
                 target_udp_addr: addr,
             },
             ShardMeshMessage::BulletTransfer(BulletTransfer {
@@ -749,8 +887,8 @@ mod tests {
             }),
             ShardMeshMessage::HeartbeatPing { from: 1, seq: 42 },
             ShardMeshMessage::HeartbeatPong { from: 2, seq: 42 },
-            ShardMeshMessage::StateCheckpoint(SectorCheckpoint {
-                sector: SectorId::SectorA,
+            ShardMeshMessage::StateCheckpoint(RegionCheckpoint {
+                region_id: DEFAULT_REGION_A,
                 tick: 120,
                 tanks: Vec::new(),
                 bullets: Vec::new(),
@@ -759,8 +897,9 @@ mod tests {
             }),
             ShardMeshMessage::TopologyUpdate {
                 leader_id: 3,
-                assignments: vec![SectorAssignmentInfo {
-                    sector: SectorId::SectorA,
+                topology_epoch: 2,
+                assignments: vec![RegionAssignment {
+                    region: region_a,
                     primary: 1,
                     backup: Some(2),
                 }],
@@ -770,8 +909,8 @@ mod tests {
                     kind: PowerUpKind::SpeedBoost,
                 }],
             },
-            ShardMeshMessage::TakeoverSector {
-                sector: SectorId::SectorA,
+            ShardMeshMessage::TakeoverRegion {
+                region: region_a,
                 crashed_node: 1,
             },
             ShardMeshMessage::Election { candidate_id: 2 },

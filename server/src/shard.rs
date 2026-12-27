@@ -13,9 +13,10 @@ use matchmaster::{
     EventHoldbackQueue, HeartbeatTracker, NodeIdentity, TotalOrderSequencer,
 };
 use protocol::{
-    ByzantineFaultKind, ByzantineProof, ClusterNodeInfo, DebugShardSnapshot, EventId, GameEvent,
-    InputFrame, NodeId, NodeRole, Packet, PeerReceiptCrossCheck, SectorCheckpoint, SectorId,
-    SequencedEvent, ShardMeshMessage, SignedEventReceipt, TankTransferState,
+    ByzantineFaultKind, ByzantineProof, ClusterNodeInfo, DEFAULT_REGION_A, DebugShardSnapshot,
+    EventId, GameEvent, InputFrame, NodeId, NodeRole, Packet, PeerReceiptCrossCheck, Region,
+    RegionCheckpoint, RegionId, SequencedEvent, ShardMeshMessage, SignedEventReceipt,
+    TankTransferState,
 };
 use simulation::{World, sector};
 use std::collections::{HashMap, HashSet};
@@ -31,7 +32,7 @@ use tokio::time::{self, MissedTickBehavior};
 struct RedirectRecord {
     tank_id: u32,
     new_udp_addr: SocketAddr,
-    sector: SectorId,
+    region_id: RegionId,
     expires_at: Instant,
 }
 
@@ -54,9 +55,9 @@ pub struct ShardServer {
     directory: ClusterDirectory,
     mesh: ShardMeshHandle,
     mesh_rx: mpsc::UnboundedReceiver<MeshEvent>,
-    owned_sectors: HashSet<SectorId>,
-    /// Tracks which sector each authoritative tank currently belongs to (for hysteresis handoff).
-    tank_sectors: HashMap<u32, SectorId>,
+    owned_regions: HashSet<RegionId>,
+    /// Tracks which region each authoritative tank currently belongs to (for hysteresis handoff).
+    tank_regions: HashMap<u32, RegionId>,
     /// Tanks imported via TCP handoff awaiting their client's first UDP packet on this shard.
     pending_clients: HashMap<u32, SocketAddr>,
     /// Recently redirected clients so retransmitted UDP frames still receive `RedirectShard`.
@@ -67,8 +68,8 @@ pub struct ShardServer {
     early_resumes: HashMap<u32, (SocketAddr, String, Instant)>,
     /// Passive read-only `debug` visualizer subscribers receiving full shard telemetry snapshots.
     debug_subscribers: HashMap<SocketAddr, Instant>,
-    /// Tracks whether we sent a non-empty ghost sync last tick so empty clears are sent once.
-    had_ghosts_in_overlap: HashSet<SectorId>,
+    /// Tracks `(owned_region, neighbor_region)` pairs that sent non-empty ghosts last tick so clears are sent once.
+    had_ghosts_in_overlap: HashSet<(RegionId, RegionId)>,
     /// Cluster membership table, primary/backup assignments, and known leader.
     membership: ClusterMembership,
     /// Bidirectional TCP heartbeat failure detector (500 ms ping / 1500 ms crash threshold).
@@ -117,13 +118,14 @@ impl ShardServer {
         let socket = UdpSocket::bind(udp_bind_addr).await?;
         let info = self_info.read().await.clone();
         println!(
-            "Shard node #{} (sector {}) UDP listening on {udp_bind_addr}",
-            info.node_id,
-            info.sector.as_str()
+            "Shard node #{} (region #{}) UDP listening on {udp_bind_addr}",
+            info.node_id, info.initial_region
         );
 
-        let mut owned_sectors = HashSet::new();
-        owned_sectors.insert(info.sector);
+        let mut owned_regions = HashSet::new();
+        if info.initial_region != 0 {
+            owned_regions.insert(info.initial_region);
+        }
 
         let mut membership = ClusterMembership::new();
         membership.upsert_member(info.clone());
@@ -158,8 +160,8 @@ impl ShardServer {
             directory,
             mesh,
             mesh_rx,
-            owned_sectors,
-            tank_sectors: HashMap::new(),
+            owned_regions,
+            tank_regions: HashMap::new(),
             pending_clients: HashMap::new(),
             recent_redirects: HashMap::new(),
             bridge_ghosts: HashMap::new(),
@@ -283,8 +285,16 @@ impl ShardServer {
 
     async fn build_debug_snapshot(&self) -> DebugShardSnapshot {
         let info = self.self_info.read().await.clone();
-        let mut owned_sectors: Vec<SectorId> = self.owned_sectors.iter().copied().collect();
-        owned_sectors.sort();
+        let mut owned_ids: Vec<RegionId> = self.owned_regions.iter().copied().collect();
+        owned_ids.sort_unstable();
+        let owned_regions: Vec<Region> = owned_ids
+            .into_iter()
+            .map(|id| {
+                self.membership
+                    .region(id)
+                    .unwrap_or_else(|| sector::default_region_for_id(id))
+            })
+            .collect();
         let mut connected_peer_ids: Vec<NodeId> = self
             .mesh
             .connected_peers()
@@ -301,8 +311,9 @@ impl ShardServer {
         DebugShardSnapshot {
             node_id: info.node_id,
             role: info.role,
-            owned_sectors,
+            owned_regions,
             leader_id: self.membership.leader_id,
+            topology_epoch: self.membership.topology_epoch,
             assignments: self.membership.assignment_infos(),
             tick: self.world.tick,
             last_committed_event_seq: self.last_committed_event_seq,
@@ -317,7 +328,6 @@ impl ShardServer {
             ghost_bullets: self
                 .world
                 .ghost_bullets()
-                .iter()
                 .map(|b| b.to_snapshot())
                 .collect(),
             impacts: snap.impacts,
@@ -334,12 +344,12 @@ impl ShardServer {
             return;
         }
         let now = Instant::now();
-        let primary_sector = self.primary_sector().await;
+        let primary_region = self.primary_region_obj().await;
         let world = &mut self.world;
-        let tank_sectors = &mut self.tank_sectors;
+        let tank_regions = &mut self.tank_regions;
         let (session, joined) = self.clients.get_or_insert_with(addr, now, || {
-            let id = world.spawn_tank_in_sector(primary_sector);
-            tank_sectors.insert(id, primary_sector);
+            let id = world.spawn_tank_in_region(&primary_region);
+            tank_regions.insert(id, primary_region.id);
             id
         });
 
@@ -349,12 +359,12 @@ impl ShardServer {
             let label = world.tank(tank_id).map_or("?", |t| t.name.as_str());
             println!("Client {addr} joined as {label} (tank #{tank_id})");
         }
-        let sector = self
-            .tank_sectors
+        let region_id = self
+            .tank_regions
             .get(&tank_id)
             .copied()
-            .unwrap_or(primary_sector);
-        self.send_packet(&Packet::AssignTank { tank_id, sector }, addr)
+            .unwrap_or(primary_region.id);
+        self.send_packet(&Packet::AssignTank { tank_id, region_id }, addr)
             .await;
     }
 
@@ -372,13 +382,13 @@ impl ShardServer {
         if !name.is_empty() {
             self.world.set_tank_name(tank_id, &name);
         }
-        let primary_sector = self.primary_sector().await;
-        let sector = self
-            .tank_sectors
+        let primary_region_id = self.primary_region_id().await;
+        let region_id = self
+            .tank_regions
             .get(&tank_id)
             .copied()
-            .unwrap_or(primary_sector);
-        self.send_packet(&Packet::AssignTank { tank_id, sector }, addr)
+            .unwrap_or(primary_region_id);
+        self.send_packet(&Packet::AssignTank { tank_id, region_id }, addr)
             .await;
         let snapshot = Packet::ServerSnap(self.world.snapshot());
         self.send_packet(&snapshot, addr).await;
@@ -399,12 +409,12 @@ impl ShardServer {
             self.clients.insert_transferred(addr, tank_id, now);
         }
 
-        let primary_sector = self.primary_sector().await;
+        let primary_region = self.primary_region_obj().await;
         let world = &mut self.world;
-        let tank_sectors = &mut self.tank_sectors;
+        let tank_regions = &mut self.tank_regions;
         let (session, joined) = self.clients.get_or_insert_with(addr, now, || {
-            let id = world.spawn_tank_in_sector(primary_sector);
-            tank_sectors.insert(id, primary_sector);
+            let id = world.spawn_tank_in_region(&primary_region);
+            tank_regions.insert(id, primary_region.id);
             id
         });
 
@@ -415,12 +425,12 @@ impl ShardServer {
 
         if joined {
             println!("Client {addr} joined as tank #{tank_id}");
-            let sector = self
-                .tank_sectors
+            let region_id = self
+                .tank_regions
                 .get(&tank_id)
                 .copied()
-                .unwrap_or(primary_sector);
-            self.send_packet(&Packet::AssignTank { tank_id, sector }, addr)
+                .unwrap_or(primary_region.id);
+            self.send_packet(&Packet::AssignTank { tank_id, region_id }, addr)
                 .await;
         }
     }
@@ -435,7 +445,7 @@ impl ShardServer {
             let redirect = Packet::RedirectShard {
                 tank_id: rec.tank_id,
                 new_udp_addr: rec.new_udp_addr,
-                sector: rec.sector,
+                region_id: rec.region_id,
             };
             self.send_packet(&redirect, addr).await;
             return true;
@@ -443,28 +453,29 @@ impl ShardServer {
         false
     }
 
-    /// If this server owns zero sectors (standby node), redirect incoming UDP clients to
+    /// If this server owns zero regions (standby node), redirect incoming UDP clients to
     /// an active primary shard instead of spawning a local tank.
     async fn redirect_if_standby(&self, addr: SocketAddr) -> bool {
-        if !self.owned_sectors.is_empty() {
+        if !self.owned_regions.is_empty() {
             return false;
         }
-        let target = match self.membership.any_active_sector_endpoint() {
+        let target = match self.membership.any_active_region_endpoint() {
             Some(ep) => Some(ep),
             None => {
                 let peers = self.mesh.connected_peers().await;
                 peers
                     .iter()
-                    .find(|p| p.sector == SectorId::SectorA)
+                    .find(|p| p.initial_region == DEFAULT_REGION_A)
+                    .or_else(|| peers.iter().find(|p| p.initial_region != 0))
                     .or_else(|| peers.first())
-                    .map(|p| (p.sector, p.udp_addr))
+                    .map(|p| (p.initial_region, p.udp_addr))
             }
         };
-        if let Some((sector, new_udp_addr)) = target {
+        if let Some((region_id, new_udp_addr)) = target {
             let redirect = Packet::RedirectShard {
                 tank_id: 0,
                 new_udp_addr,
-                sector,
+                region_id,
             };
             self.send_packet(&redirect, addr).await;
         }
@@ -476,10 +487,8 @@ impl ShardServer {
         match event {
             MeshEvent::PeerConnected(info) => {
                 println!(
-                    "ShardMesh connected to node #{} (sector {}, udp {})",
-                    info.node_id,
-                    info.sector.as_str(),
-                    info.udp_addr
+                    "ShardMesh connected to node #{} (region #{}, udp {})",
+                    info.node_id, info.initial_region, info.udp_addr
                 );
                 let peer_id = info.node_id;
                 let peer_role = info.role;
@@ -638,16 +647,15 @@ impl ShardServer {
         let reassigned = self.membership.reassign_failed_node(crashed_id);
         for assignment in &reassigned {
             println!(
-                "Reassigning orphaned sector {} to backup node #{}",
-                assignment.sector.as_str(),
-                assignment.primary
+                "Reassigning orphaned region #{} to backup node #{}",
+                assignment.region.id, assignment.primary
             );
             if assignment.primary == my_id {
-                self.handle_sector_takeover(assignment.sector, crashed_id)
+                self.handle_region_takeover(assignment.region, crashed_id)
                     .await;
             } else {
-                let msg = ShardMeshMessage::TakeoverSector {
-                    sector: assignment.sector,
+                let msg = ShardMeshMessage::TakeoverRegion {
+                    region: assignment.region,
                     crashed_node: crashed_id,
                 };
                 let _ = self.mesh.send_to_node(assignment.primary, msg).await;
@@ -660,6 +668,7 @@ impl ShardServer {
         let leader_id = self.self_info.read().await.node_id;
         let msg = ShardMeshMessage::TopologyUpdate {
             leader_id,
+            topology_epoch: self.membership.topology_epoch,
             assignments: self.membership.assignment_infos(),
             powerups: self.world.snapshot().powerups,
         };
@@ -668,14 +677,14 @@ impl ShardServer {
 
     async fn replicate_checkpoints(&self) {
         let my_id = self.self_info.read().await.node_id;
-        for &sector in &self.owned_sectors {
-            let Some(backup_id) = self.membership.backup_for(sector) else {
+        for &region_id in &self.owned_regions {
+            let Some(backup_id) = self.membership.backup_for(region_id) else {
                 continue;
             };
             if backup_id == my_id {
                 continue;
             }
-            let checkpoint = self.build_sector_checkpoint(sector);
+            let checkpoint = self.build_region_checkpoint(region_id);
             let _ = self
                 .mesh
                 .send_to_node(backup_id, ShardMeshMessage::StateCheckpoint(checkpoint))
@@ -683,11 +692,11 @@ impl ShardServer {
         }
     }
 
-    fn build_sector_checkpoint(&self, sector: SectorId) -> SectorCheckpoint {
+    fn build_region_checkpoint(&self, region_id: RegionId) -> RegionCheckpoint {
         let tanks: Vec<TankTransferState> = self
             .world
             .tanks()
-            .filter(|t| self.tank_sectors.get(&t.id).copied().unwrap_or(sector) == sector)
+            .filter(|t| self.tank_regions.get(&t.id).copied().unwrap_or(region_id) == region_id)
             .filter_map(|t| self.world.export_tank_state(t.id))
             .collect();
 
@@ -696,8 +705,8 @@ impl ShardServer {
             .filter_map(|t| self.clients.addr_for_tank(t.id).map(|addr| (t.id, addr)))
             .collect();
 
-        SectorCheckpoint {
-            sector,
+        RegionCheckpoint {
+            region_id,
             tick: self.world.tick,
             tanks,
             bullets: self.world.export_bullets(),
@@ -706,20 +715,21 @@ impl ShardServer {
         }
     }
 
-    async fn handle_sector_takeover(&mut self, sector: SectorId, crashed_node: NodeId) {
+    async fn handle_region_takeover(&mut self, region: Region, crashed_node: NodeId) {
         let my_udp = self.self_info.read().await.udp_addr;
         println!(
-            "Taking over orphaned sector {} from crashed node #{crashed_node}",
-            sector.as_str()
+            "Taking over orphaned region #{} from crashed node #{crashed_node}",
+            region.id
         );
-        self.owned_sectors.insert(sector);
+        self.owned_regions.insert(region.id);
+        self.world.clear_ghosts_from_region(region.id);
 
-        let Some(cp) = self.checkpoints.take(sector) else {
+        let Some(cp) = self.checkpoints.take(region.id) else {
             return;
         };
         for tank in &cp.tanks {
             self.world.import_tank(tank);
-            self.tank_sectors.insert(tank.id, sector);
+            self.tank_regions.insert(tank.id, region.id);
         }
         for bullet in cp.bullets {
             self.world.spawn_transferred_bullet(bullet);
@@ -729,7 +739,7 @@ impl ShardServer {
             let redirect = Packet::RedirectShard {
                 tank_id,
                 new_udp_addr: my_udp,
-                sector,
+                region_id: region.id,
             };
             self.send_packet(&redirect, addr).await;
         }
@@ -737,8 +747,8 @@ impl ShardServer {
             self.world.apply_game_event(&missed.event);
         }
         println!(
-            "Recovered sector {} from checkpoint tick {} ({} tank(s))",
-            sector.as_str(),
+            "Recovered region #{} from checkpoint tick {} ({} tank(s))",
+            region.id,
             cp.tick,
             cp.tanks.len()
         );
@@ -748,30 +758,31 @@ impl ShardServer {
         match msg {
             ShardMeshMessage::Hello(_) => {}
             ShardMeshMessage::GhostSync {
-                source_sector,
+                source_region,
                 ghosts,
                 ghost_bullets,
             } => {
-                if !self.owned_sectors.contains(&source_sector) {
+                if !self.owned_regions.contains(&source_region) {
                     let now = Instant::now();
                     self.bridge_ghosts.retain(|_, exp| *exp > now);
                     for g in &ghosts {
                         self.bridge_ghosts.remove(&g.id);
                     }
                     let preserve: HashSet<u32> = self.bridge_ghosts.keys().copied().collect();
-                    self.world.sync_ghosts_preserving(&ghosts, &preserve);
-                    self.world.sync_ghost_bullets(&ghost_bullets);
+                    self.world
+                        .sync_ghosts_preserving(source_region, &ghosts, &preserve);
+                    self.world.sync_ghost_bullets(source_region, &ghost_bullets);
                 }
             }
             ShardMeshMessage::HandoffTransfer {
                 tank,
                 client_udp_addr,
-                target_sector,
+                target_region,
             } => {
                 let now = Instant::now();
                 let tank_id = tank.id;
                 self.world.import_tank(&tank);
-                self.tank_sectors.insert(tank_id, target_sector);
+                self.tank_regions.insert(tank_id, target_region);
                 self.pending_clients.remove(&tank_id);
                 self.bridge_ghosts.remove(&tank_id);
 
@@ -791,7 +802,7 @@ impl ShardServer {
                 self.send_packet(
                     &Packet::AssignTank {
                         tank_id,
-                        sector: target_sector,
+                        region_id: target_region,
                     },
                     resolved_addr,
                 )
@@ -800,38 +811,54 @@ impl ShardServer {
                 self.send_packet(&snapshot, resolved_addr).await;
 
                 // Immediately push updated ghosts back to the previous owner to confirm its bridge ghost.
-                let ghosts = self.world.tanks_in_overlap_zone(target_sector);
-                let ghost_bullets = self.world.bullets_in_overlap_zone();
-                if !ghosts.is_empty() || !ghost_bullets.is_empty() {
-                    self.had_ghosts_in_overlap.insert(target_sector);
+                let all_regions = self.effective_regions().await;
+                let from_regions: Vec<Region> = all_regions
+                    .iter()
+                    .copied()
+                    .filter(|r| {
+                        r.id != target_region
+                            && self.primary_node_for_region_sync(r.id) == Some(from)
+                    })
+                    .collect();
+                for neighbor_region in from_regions {
+                    let ghosts: Vec<TankTransferState> = self
+                        .world
+                        .tanks()
+                        .filter(|t| {
+                            self.tank_regions.get(&t.id).copied() == Some(target_region)
+                                && sector::is_in_tank_ghost_zone_for_region(&neighbor_region, t.pos)
+                        })
+                        .filter_map(|t| self.world.export_tank_state(t.id))
+                        .collect();
+                    let ghost_bullets = self.world.bullets_for_neighbor_region(&neighbor_region);
+                    if !ghosts.is_empty() || !ghost_bullets.is_empty() {
+                        self.had_ghosts_in_overlap
+                            .insert((target_region, neighbor_region.id));
+                    }
+                    let sync = ShardMeshMessage::GhostSync {
+                        source_region: target_region,
+                        ghosts,
+                        ghost_bullets,
+                    };
+                    let _ = self.mesh.send_to_node(from, sync).await;
                 }
-                let sync = ShardMeshMessage::GhostSync {
-                    source_sector: target_sector,
-                    ghosts,
-                    ghost_bullets,
-                };
-                let _ = self.mesh.send_to_node(from, sync).await;
 
                 let my_udp = self.self_info.read().await.udp_addr;
                 let ack = ShardMeshMessage::HandoffAck {
                     tank_id,
-                    target_sector,
+                    target_region,
                     target_udp_addr: my_udp,
                 };
                 let _ = self.mesh.send_to_node(from, ack).await;
-                println!(
-                    "Accepted handoff of tank #{tank_id} into sector {}",
-                    target_sector.as_str()
-                );
+                println!("Accepted handoff of tank #{tank_id} into region #{target_region}");
             }
             ShardMeshMessage::HandoffAck {
                 tank_id,
-                target_sector,
+                target_region,
                 target_udp_addr,
             } => {
                 println!(
-                    "Handoff acknowledged for tank #{tank_id} -> sector {} ({target_udp_addr})",
-                    target_sector.as_str()
+                    "Handoff acknowledged for tank #{tank_id} -> region #{target_region} ({target_udp_addr})"
                 );
             }
             ShardMeshMessage::BulletTransfer(transfer) => {
@@ -852,11 +879,12 @@ impl ShardServer {
             }
             ShardMeshMessage::TopologyUpdate {
                 leader_id,
+                topology_epoch,
                 assignments,
                 powerups,
             } => {
                 self.membership
-                    .apply_topology_update(leader_id, &assignments);
+                    .apply_topology_update(leader_id, topology_epoch, &assignments);
                 if self.last_committed_event_seq == 0 && !powerups.is_empty() {
                     self.world.sync_initial_powerups(&powerups);
                 }
@@ -873,11 +901,11 @@ impl ShardServer {
                     self.start_bully_election(Instant::now()).await;
                 }
             }
-            ShardMeshMessage::TakeoverSector {
-                sector,
+            ShardMeshMessage::TakeoverRegion {
+                region,
                 crashed_node,
             } => {
-                self.handle_sector_takeover(sector, crashed_node).await;
+                self.handle_region_takeover(region, crashed_node).await;
             }
             ShardMeshMessage::Election { candidate_id } => {
                 let now = Instant::now();
@@ -903,7 +931,7 @@ impl ShardServer {
                     self.membership.upsert_member(ClusterNodeInfo {
                         node_id: leader_id,
                         role: NodeRole::Matchmaster,
-                        sector: SectorId::SectorA,
+                        initial_region: DEFAULT_REGION_A,
                         udp_addr,
                         tcp_addr,
                         verifying_key: key,
@@ -1265,7 +1293,7 @@ impl ShardServer {
         for (addr, tank_id) in self.clients.prune_timed_out(now, self.client_timeout) {
             println!("Client {addr} (tank #{tank_id}) timed out");
             self.world.remove_tank(tank_id);
-            self.tank_sectors.remove(&tank_id);
+            self.tank_regions.remove(&tank_id);
         }
 
         let has_activity = !self.clients.is_empty()
@@ -1273,7 +1301,7 @@ impl ShardServer {
             || self.world.tanks().next().is_some()
             || self.world.ghost_tanks().next().is_some()
             || !self.world.bullets.is_empty()
-            || !self.world.ghost_bullets().is_empty()
+            || self.world.has_ghost_bullets()
             || self.world.has_pending_powerup_respawns();
 
         if has_activity {
@@ -1314,15 +1342,15 @@ impl ShardServer {
             .map(|(addr, session)| (addr, session.tank_id))
             .collect();
 
-        let primary_sector = self.primary_sector().await;
+        let primary_region_id = self.primary_region_id().await;
         for (addr, tank_id) in recipients {
             if resend_assignment {
-                let sector = self
-                    .tank_sectors
+                let region_id = self
+                    .tank_regions
                     .get(&tank_id)
                     .copied()
-                    .unwrap_or(primary_sector);
-                self.send_packet(&Packet::AssignTank { tank_id, sector }, addr)
+                    .unwrap_or(primary_region_id);
+                self.send_packet(&Packet::AssignTank { tank_id, region_id }, addr)
                     .await;
             }
             if let Err(err) = self.socket.send_to(&bytes, addr).await {
@@ -1331,72 +1359,148 @@ impl ShardServer {
         }
     }
 
+    async fn effective_regions(&self) -> Vec<Region> {
+        let mut by_id: std::collections::BTreeMap<RegionId, Region> = self
+            .membership
+            .regions()
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+        for &rid in &self.owned_regions {
+            by_id
+                .entry(rid)
+                .or_insert_with(|| sector::default_region_for_id(rid));
+        }
+        for peer in self.mesh.connected_peers().await {
+            if peer.initial_region != 0 {
+                by_id
+                    .entry(peer.initial_region)
+                    .or_insert_with(|| sector::default_region_for_id(peer.initial_region));
+            }
+        }
+        by_id.into_values().collect()
+    }
+
+    fn primary_node_for_region_sync(&self, region_id: RegionId) -> Option<NodeId> {
+        self.membership.primary_for(region_id)
+    }
+
+    fn resolve_peer_for_region(
+        &self,
+        region_id: RegionId,
+        peers: &[ClusterNodeInfo],
+    ) -> Option<ClusterNodeInfo> {
+        if let Some(primary_id) = self.membership.primary_for(region_id)
+            && let Some(peer) = peers.iter().find(|p| p.node_id == primary_id)
+        {
+            return Some(peer.clone());
+        }
+        peers
+            .iter()
+            .find(|p| p.initial_region == region_id)
+            .cloned()
+    }
+
     async fn process_overlap_and_handoffs(&mut self, now: Instant) {
         let peers = self.mesh.connected_peers().await;
-        let sectors: Vec<SectorId> = self.owned_sectors.iter().copied().collect();
+        let all_regions = self.effective_regions().await;
+        let owned_ids: Vec<RegionId> = self.owned_regions.iter().copied().collect();
 
-        for owned_sector in sectors {
-            let neighbor_sector = owned_sector.other();
-            // Skip cross-shard sync if this node already owns both sectors (e.g. post-failover).
-            if self.owned_sectors.contains(&neighbor_sector) {
-                continue;
-            }
-            let Some(neighbor) = peers.iter().find(|p| p.sector == neighbor_sector).cloned() else {
+        for owned_id in owned_ids {
+            let Some(owner_region) = all_regions.iter().copied().find(|r| r.id == owned_id) else {
                 continue;
             };
+            let mut ghosts_by_neighbor: HashMap<RegionId, Vec<TankTransferState>> = HashMap::new();
+            let mut handoffs: Vec<(u32, RegionId)> = Vec::new();
 
-            let mut ghosts_to_sync: Vec<TankTransferState> = Vec::new();
-            let mut handoffs: Vec<u32> = Vec::new();
+            let tank_positions: Vec<_> = self.world.tanks().map(|t| (t.id, t.pos)).collect();
 
-            let tank_ids: Vec<(u32, f32)> = self.world.tanks().map(|t| (t.id, t.pos.x)).collect();
-
-            for (tank_id, x) in tank_ids {
-                let owner = self
-                    .tank_sectors
-                    .get(&tank_id)
-                    .copied()
-                    .unwrap_or(owned_sector);
-                if owner != owned_sector {
+            for (tank_id, pos) in tank_positions {
+                let owner = self.tank_regions.get(&tank_id).copied().unwrap_or(owned_id);
+                if owner != owned_id {
                     continue;
                 }
 
-                if sector::should_handoff(owner, x) == Some(neighbor_sector) {
-                    handoffs.push(tank_id);
-                } else if sector::should_replicate_ghost(owner, x).is_some()
-                    && let Some(state) = self.world.export_tank_state(tank_id)
-                {
-                    ghosts_to_sync.push(state);
-                }
-            }
-
-            let ghost_bullets_to_sync = self.world.bullets_in_overlap_zone();
-
-            // Send ghost state while any tank or bullet is in Z, plus one empty sync to clear.
-            let has_overlap_entities =
-                !ghosts_to_sync.is_empty() || !ghost_bullets_to_sync.is_empty();
-            let should_send_ghosts =
-                has_overlap_entities || self.had_ghosts_in_overlap.contains(&owned_sector);
-            if should_send_ghosts {
-                if !has_overlap_entities {
-                    self.had_ghosts_in_overlap.remove(&owned_sector);
+                if let Some(target_region_id) = sector::should_handoff(owner, pos, &all_regions) {
+                    if self.owned_regions.contains(&target_region_id) {
+                        self.tank_regions.insert(tank_id, target_region_id);
+                    } else {
+                        handoffs.push((tank_id, target_region_id));
+                    }
                 } else {
-                    self.had_ghosts_in_overlap.insert(owned_sector);
+                    let targets = sector::ghost_target_regions_for_tank(owner, pos, &all_regions);
+                    if !targets.is_empty()
+                        && let Some(state) = self.world.export_tank_state(tank_id)
+                    {
+                        for target_region_id in targets {
+                            if !self.owned_regions.contains(&target_region_id) {
+                                ghosts_by_neighbor
+                                    .entry(target_region_id)
+                                    .or_default()
+                                    .push(state.clone());
+                            }
+                        }
+                    }
                 }
-                let msg = ShardMeshMessage::GhostSync {
-                    source_sector: owned_sector,
-                    ghosts: ghosts_to_sync,
-                    ghost_bullets: ghost_bullets_to_sync,
-                };
-                let _ = self.mesh.send_to_node(neighbor.node_id, msg).await;
             }
 
-            for tank_id in handoffs {
-                self.perform_handoff(tank_id, &neighbor, now).await;
+            // Send per-neighbor GhostSync (for all non-owned regions in the topology).
+            for neighbor_region in &all_regions {
+                if self.owned_regions.contains(&neighbor_region.id) {
+                    continue;
+                }
+                let Some(neighbor_peer) = self.resolve_peer_for_region(neighbor_region.id, &peers)
+                else {
+                    continue;
+                };
+                let ghosts = ghosts_by_neighbor
+                    .remove(&neighbor_region.id)
+                    .unwrap_or_default();
+                let ghost_bullets = self.world.bullets_for_neighbor_region(neighbor_region);
+
+                let pair = (owned_id, neighbor_region.id);
+                let has_overlap_entities = !ghosts.is_empty() || !ghost_bullets.is_empty();
+                let should_send =
+                    has_overlap_entities || self.had_ghosts_in_overlap.contains(&pair);
+                if should_send {
+                    if !has_overlap_entities {
+                        self.had_ghosts_in_overlap.remove(&pair);
+                    } else {
+                        self.had_ghosts_in_overlap.insert(pair);
+                    }
+                    let msg = ShardMeshMessage::GhostSync {
+                        source_region: owned_id,
+                        ghosts,
+                        ghost_bullets,
+                    };
+                    let _ = self.mesh.send_to_node(neighbor_peer.node_id, msg).await;
+                }
+            }
+
+            for (tank_id, target_region_id) in handoffs {
+                if let Some(neighbor_peer) = self.resolve_peer_for_region(target_region_id, &peers)
+                {
+                    self.perform_handoff(
+                        tank_id,
+                        &owner_region,
+                        target_region_id,
+                        &neighbor_peer,
+                        now,
+                    )
+                    .await;
+                }
             }
         }
     }
 
-    async fn perform_handoff(&mut self, tank_id: u32, target: &ClusterNodeInfo, now: Instant) {
+    async fn perform_handoff(
+        &mut self,
+        tank_id: u32,
+        owner_region: &Region,
+        target_region_id: RegionId,
+        target: &ClusterNodeInfo,
+        now: Instant,
+    ) {
         let Some(client_addr) = self
             .clients
             .remove_by_tank_id(tank_id)
@@ -1407,11 +1511,11 @@ impl ShardServer {
         let Some(tank) = self.world.export_tank(tank_id) else {
             return;
         };
-        self.tank_sectors.remove(&tank_id);
+        self.tank_regions.remove(&tank_id);
 
         // Keep a bridge ghost immediately so local clients never see the tank vanish mid-handoff.
-        if sector::is_in_tank_ghost_zone(tank.pos.x) {
-            self.world.add_ghost_tank(&tank);
+        if sector::is_in_tank_ghost_zone_for_region(owner_region, tank.pos) {
+            self.world.add_ghost_tank(target_region_id, &tank);
             self.bridge_ghosts.insert(
                 tank_id,
                 now + Duration::from_millis(net::HANDOFF_BRIDGE_GRACE_MS),
@@ -1421,7 +1525,7 @@ impl ShardServer {
         let transfer = ShardMeshMessage::HandoffTransfer {
             tank,
             client_udp_addr: client_addr,
-            target_sector: target.sector,
+            target_region: target_region_id,
         };
         let _ = self.mesh.send_to_node(target.node_id, transfer).await;
 
@@ -1430,7 +1534,7 @@ impl ShardServer {
             RedirectRecord {
                 tank_id,
                 new_udp_addr: target.udp_addr,
-                sector: target.sector,
+                region_id: target_region_id,
                 expires_at: now + self.client_timeout,
             },
         );
@@ -1438,31 +1542,38 @@ impl ShardServer {
         let redirect = Packet::RedirectShard {
             tank_id,
             new_udp_addr: target.udp_addr,
-            sector: target.sector,
+            region_id: target_region_id,
         };
         self.send_packet(&redirect, client_addr).await;
         println!(
-            "Handed off tank #{tank_id} to node #{} (sector {}, {})",
-            target.node_id,
-            target.sector.as_str(),
-            target.udp_addr
+            "Handed off tank #{tank_id} to node #{} (region #{target_region_id}, {})",
+            target.node_id, target.udp_addr
         );
     }
 
     async fn forward_crossing_bullets(&mut self) {
+        let all_regions = self.effective_regions().await;
         let forwarded = self
             .world
-            .drain_bullets_for_other_sector(&self.owned_sectors);
+            .drain_bullets_for_other_regions(&self.owned_regions, &all_regions);
         if forwarded.is_empty() {
             return;
         }
         let peers = self.mesh.connected_peers().await;
-        for bullet in forwarded {
-            let target_sector = sector::sector_for_x(bullet.pos.x);
-            if sector::is_in_ghost_zone(bullet.pos.x) {
-                self.world.add_ghost_bullet(bullet);
+        let owned_regions: Vec<Region> = all_regions
+            .iter()
+            .copied()
+            .filter(|r| self.owned_regions.contains(&r.id))
+            .collect();
+
+        for (target_region_id, bullet) in forwarded {
+            if owned_regions
+                .iter()
+                .any(|r| sector::is_in_ghost_zone_for_region(r, bullet.pos))
+            {
+                self.world.add_ghost_bullet(target_region_id, bullet);
             }
-            if let Some(peer) = peers.iter().find(|p| p.sector == target_sector) {
+            if let Some(peer) = self.resolve_peer_for_region(target_region_id, &peers) {
                 let _ = self
                     .mesh
                     .send_to_node(peer.node_id, ShardMeshMessage::BulletTransfer(bullet))
@@ -1471,8 +1582,19 @@ impl ShardServer {
         }
     }
 
-    async fn primary_sector(&self) -> SectorId {
-        self.self_info.read().await.sector
+    async fn primary_region_id(&self) -> RegionId {
+        if let Some(&id) = self.owned_regions.iter().min() {
+            id
+        } else {
+            self.self_info.read().await.initial_region
+        }
+    }
+
+    async fn primary_region_obj(&self) -> Region {
+        let id = self.primary_region_id().await;
+        self.membership
+            .region(id)
+            .unwrap_or_else(|| sector::default_region_for_id(id))
     }
 
     async fn send_packet(&self, packet: &Packet, addr: SocketAddr) {
@@ -1490,17 +1612,20 @@ impl ShardServer {
 mod tests {
     use super::*;
     use glam::Vec2;
-    use protocol::NodeRole;
+    use protocol::{DEFAULT_REGION_A, DEFAULT_REGION_B, NodeRole};
     use std::net::Ipv4Addr;
 
-    async fn spawn_test_node(node_id: NodeId, sector: SectorId) -> (ShardServer, ClusterNodeInfo) {
-        spawn_test_node_with_role(node_id, sector, NodeRole::Worker).await
+    async fn spawn_test_node(
+        node_id: NodeId,
+        initial_region: RegionId,
+    ) -> (ShardServer, ClusterNodeInfo) {
+        spawn_test_node_with_role(node_id, initial_region, NodeRole::Worker).await
     }
 
     #[tokio::test]
     async fn overlap_zone_ghost_replication_and_bidirectional_handoff() {
-        let (mut srv_a, _info_a) = spawn_test_node(1, SectorId::SectorA).await;
-        let (mut srv_b, info_b) = spawn_test_node(2, SectorId::SectorB).await;
+        let (mut srv_a, _info_a) = spawn_test_node(1, DEFAULT_REGION_A).await;
+        let (mut srv_b, info_b) = spawn_test_node(2, DEFAULT_REGION_B).await;
 
         // Connect A and B directly over TCP ShardMesh.
         srv_a.mesh.ensure_connected(info_b.clone()).await;
@@ -1534,7 +1659,7 @@ mod tests {
 
         // 1. Place tank in A's overlap zone Z (x = 950).
         let tank_id = srv_a.world.spawn_tank_at(100, Vec2::new(950.0, 700.0)).id;
-        srv_a.tank_sectors.insert(tank_id, SectorId::SectorA);
+        srv_a.tank_regions.insert(tank_id, DEFAULT_REGION_A);
         srv_a
             .clients
             .insert_transferred(client_addr, tank_id, Instant::now());
@@ -1566,7 +1691,7 @@ mod tests {
             Packet::RedirectShard {
                 tank_id,
                 new_udp_addr: info_b.udp_addr,
-                sector: SectorId::SectorB,
+                region_id: DEFAULT_REGION_B,
             }
         );
 
@@ -1574,7 +1699,7 @@ mod tests {
             s.world.tank(tank_id).is_some() && s.world.ghost_tank(tank_id).is_none()
         })
         .await;
-        assert_eq!(srv_b.tank_sectors.get(&tank_id), Some(&SectorId::SectorB));
+        assert_eq!(srv_b.tank_regions.get(&tank_id), Some(&DEFAULT_REGION_B));
 
         // 3. Move tank back into Z (x = 950) -> B keeps authority, A gets ghost!
         srv_b.world.tank_mut(tank_id).unwrap().pos.x = 950.0;
@@ -1593,13 +1718,13 @@ mod tests {
             s.world.tank(tank_id).is_some() && s.world.ghost_tank(tank_id).is_none()
         })
         .await;
-        assert_eq!(srv_a.tank_sectors.get(&tank_id), Some(&SectorId::SectorA));
+        assert_eq!(srv_a.tank_regions.get(&tank_id), Some(&DEFAULT_REGION_A));
     }
 
     #[tokio::test]
     async fn handoff_early_resume_and_bridge_ghost_survive_race() {
-        let (mut srv_a, _info_a) = spawn_test_node(1, SectorId::SectorA).await;
-        let (mut srv_b, info_b) = spawn_test_node(2, SectorId::SectorB).await;
+        let (mut srv_a, _info_a) = spawn_test_node(1, DEFAULT_REGION_A).await;
+        let (mut srv_b, info_b) = spawn_test_node(2, DEFAULT_REGION_B).await;
 
         srv_a.mesh.ensure_connected(info_b.clone()).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -1627,7 +1752,7 @@ mod tests {
             tank_id,
             Vec2::new(simulation::config::arena::HANDOFF_MAX_X + 15.0, 700.0),
         );
-        srv_a.tank_sectors.insert(tank_id, SectorId::SectorA);
+        srv_a.tank_regions.insert(tank_id, DEFAULT_REGION_A);
         srv_a
             .clients
             .insert_transferred(client_addr, tank_id, Instant::now());
@@ -1639,7 +1764,7 @@ mod tests {
             .handle_mesh_message(
                 info_b.node_id,
                 ShardMeshMessage::GhostSync {
-                    source_sector: SectorId::SectorB,
+                    source_region: DEFAULT_REGION_B,
                     ghosts: Vec::new(),
                     ghost_bullets: Vec::new(),
                 },
@@ -1674,8 +1799,8 @@ mod tests {
                 match pkt {
                     Packet::AssignTank {
                         tank_id: id,
-                        sector,
-                    } if id == tank_id && sector == SectorId::SectorB => saw_assign = true,
+                        region_id,
+                    } if id == tank_id && region_id == DEFAULT_REGION_B => saw_assign = true,
                     Packet::ServerSnap(snap) if snap.tanks.iter().any(|t| t.id == tank_id) => {
                         saw_snap = true
                     }
@@ -1696,14 +1821,14 @@ mod tests {
 
     async fn spawn_test_node_with_role(
         node_id: NodeId,
-        sector: SectorId,
+        initial_region: RegionId,
         role: NodeRole,
     ) -> (ShardServer, ClusterNodeInfo) {
         let identity = NodeIdentity::generate();
         let info = ClusterNodeInfo {
             node_id,
             role,
-            sector,
+            initial_region,
             udp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             tcp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             verifying_key: identity.verifying_key_bytes(),
@@ -1740,11 +1865,11 @@ mod tests {
     #[tokio::test]
     async fn heartbeat_crash_detection_reassigns_sector_and_recovers_checkpoint() {
         let (mut master, info_m) =
-            spawn_test_node_with_role(3, SectorId::SectorB, NodeRole::Matchmaster).await;
+            spawn_test_node_with_role(3, DEFAULT_REGION_B, NodeRole::Matchmaster).await;
         let (mut worker_a, info_a) =
-            spawn_test_node_with_role(1, SectorId::SectorA, NodeRole::Worker).await;
+            spawn_test_node_with_role(1, DEFAULT_REGION_A, NodeRole::Worker).await;
         let (mut worker_b, info_b) =
-            spawn_test_node_with_role(2, SectorId::SectorB, NodeRole::Worker).await;
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Worker).await;
 
         worker_a.mesh.ensure_connected(info_m.clone()).await;
         worker_a.mesh.ensure_connected(info_b.clone()).await;
@@ -1774,7 +1899,7 @@ mod tests {
 
         // Wait until worker_a learns the Matchmaster's topology update.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while worker_a.membership.backup_for(SectorId::SectorA).is_none() {
+        while worker_a.membership.backup_for(DEFAULT_REGION_A).is_none() {
             let ev = time::timeout_at(deadline, worker_a.mesh_rx.recv())
                 .await
                 .expect("worker_a timed out waiting for topology")
@@ -1782,14 +1907,14 @@ mod tests {
             worker_a.handle_mesh_event(ev).await;
         }
 
-        let backup_a = master.membership.backup_for(SectorId::SectorA).unwrap();
+        let backup_a = master.membership.backup_for(DEFAULT_REGION_A).unwrap();
         assert_ne!(backup_a, info_a.node_id);
 
         // Spawn a tank on worker_a and replicate a checkpoint to its backup.
         let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client_addr = client_sock.local_addr().unwrap();
         let tank_id = worker_a.world.spawn_tank_at(77, Vec2::new(300.0, 500.0)).id;
-        worker_a.tank_sectors.insert(tank_id, SectorId::SectorA);
+        worker_a.tank_regions.insert(tank_id, DEFAULT_REGION_A);
         worker_a
             .clients
             .insert_transferred(client_addr, tank_id, Instant::now());
@@ -1801,7 +1926,7 @@ mod tests {
             &mut master
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while backup_server.checkpoints.get(SectorId::SectorA).is_none() {
+        while backup_server.checkpoints.get(DEFAULT_REGION_A).is_none() {
             let ev = time::timeout_at(deadline, backup_server.mesh_rx.recv())
                 .await
                 .expect("timed out waiting for checkpoint")
@@ -1815,13 +1940,13 @@ mod tests {
         master.on_heartbeat_tick(future).await;
         assert!(!master.membership.is_alive(info_a.node_id));
         assert_eq!(
-            master.membership.primary_for(SectorId::SectorA),
+            master.membership.primary_for(DEFAULT_REGION_A),
             Some(backup_a)
         );
 
         let expected_udp = if backup_a == info_b.node_id {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-            while !worker_b.owned_sectors.contains(&SectorId::SectorA) {
+            while !worker_b.owned_regions.contains(&DEFAULT_REGION_A) {
                 let ev = time::timeout_at(deadline, worker_b.mesh_rx.recv())
                     .await
                     .expect("timed out waiting for takeover")
@@ -1831,7 +1956,7 @@ mod tests {
             assert!(worker_b.world.tank(tank_id).is_some());
             info_b.udp_addr
         } else {
-            assert!(master.owned_sectors.contains(&SectorId::SectorA));
+            assert!(master.owned_regions.contains(&DEFAULT_REGION_A));
             assert!(master.world.tank(tank_id).is_some());
             info_m.udp_addr
         };
@@ -1847,7 +1972,7 @@ mod tests {
             Packet::RedirectShard {
                 tank_id,
                 new_udp_addr: expected_udp,
-                sector: SectorId::SectorA,
+                region_id: DEFAULT_REGION_A,
             }
         );
     }
@@ -1861,11 +1986,11 @@ mod tests {
     #[tokio::test]
     async fn bully_election_elects_highest_handles_crash_and_rejoin() {
         let (mut n1, _info1) =
-            spawn_test_node_with_role(1, SectorId::SectorA, NodeRole::Worker).await;
+            spawn_test_node_with_role(1, DEFAULT_REGION_A, NodeRole::Worker).await;
         let (mut n2, info2) =
-            spawn_test_node_with_role(2, SectorId::SectorB, NodeRole::Worker).await;
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Worker).await;
         let (mut n3, info3) =
-            spawn_test_node_with_role(3, SectorId::SectorB, NodeRole::Worker).await;
+            spawn_test_node_with_role(3, DEFAULT_REGION_B, NodeRole::Worker).await;
 
         n1.mesh.ensure_connected(info2.clone()).await;
         n1.mesh.ensure_connected(info3.clone()).await;
@@ -1953,11 +2078,11 @@ mod tests {
     #[tokio::test]
     async fn total_order_sequencer_orders_concurrent_events_and_retransmits() {
         let (mut master, info_m) =
-            spawn_test_node_with_role(3, SectorId::SectorB, NodeRole::Matchmaster).await;
+            spawn_test_node_with_role(3, DEFAULT_REGION_B, NodeRole::Matchmaster).await;
         let (mut w1, info_w1) =
-            spawn_test_node_with_role(1, SectorId::SectorA, NodeRole::Worker).await;
+            spawn_test_node_with_role(1, DEFAULT_REGION_A, NodeRole::Worker).await;
         let (mut w2, info_w2) =
-            spawn_test_node_with_role(2, SectorId::SectorB, NodeRole::Worker).await;
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Worker).await;
 
         w1.mesh.ensure_connected(info_m.clone()).await;
         w2.mesh.ensure_connected(info_m.clone()).await;
@@ -2064,12 +2189,12 @@ mod tests {
     #[tokio::test]
     async fn byzantine_equivocating_matchmaster_is_caught_and_replaced() {
         let (mut evil_master, info_m) =
-            spawn_test_node_with_role(3, SectorId::SectorB, NodeRole::Matchmaster).await;
+            spawn_test_node_with_role(3, DEFAULT_REGION_B, NodeRole::Matchmaster).await;
         evil_master.fault_mode = ByzantineFaultMode::EquivocateOnSeq(1);
         let (mut w1, info_w1) =
-            spawn_test_node_with_role(1, SectorId::SectorA, NodeRole::Worker).await;
+            spawn_test_node_with_role(1, DEFAULT_REGION_A, NodeRole::Worker).await;
         let (mut w2, info_w2) =
-            spawn_test_node_with_role(2, SectorId::SectorB, NodeRole::Worker).await;
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Worker).await;
 
         w1.mesh.ensure_connected(info_m.clone()).await;
         w2.mesh.ensure_connected(info_m.clone()).await;
@@ -2158,11 +2283,11 @@ mod tests {
     #[tokio::test]
     async fn powerup_initial_sync_and_15s_respawn_converge_across_workers() {
         let (mut master, info_m) =
-            spawn_test_node_with_role(3, SectorId::SectorB, NodeRole::Matchmaster).await;
+            spawn_test_node_with_role(3, DEFAULT_REGION_B, NodeRole::Matchmaster).await;
         let (mut w1, info_w1) =
-            spawn_test_node_with_role(1, SectorId::SectorA, NodeRole::Worker).await;
+            spawn_test_node_with_role(1, DEFAULT_REGION_A, NodeRole::Worker).await;
         let (mut w2, info_w2) =
-            spawn_test_node_with_role(2, SectorId::SectorB, NodeRole::Worker).await;
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Worker).await;
 
         w1.mesh.ensure_connected(info_m.clone()).await;
         w2.mesh.ensure_connected(info_m.clone()).await;
@@ -2238,8 +2363,8 @@ mod tests {
 
     #[tokio::test]
     async fn bullet_replicates_as_ghost_across_crossover_zone_and_transfers() {
-        let (mut srv_a, _info_a) = spawn_test_node(1, SectorId::SectorA).await;
-        let (mut srv_b, info_b) = spawn_test_node(2, SectorId::SectorB).await;
+        let (mut srv_a, _info_a) = spawn_test_node(1, DEFAULT_REGION_A).await;
+        let (mut srv_b, info_b) = spawn_test_node(2, DEFAULT_REGION_B).await;
 
         srv_a.mesh.ensure_connected(info_b.clone()).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -2265,7 +2390,7 @@ mod tests {
         srv_a.process_overlap_and_handoffs(Instant::now()).await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while srv_b.world.ghost_bullets().is_empty() {
+        while !srv_b.world.has_ghost_bullets() {
             drain_mesh(&mut srv_b).await;
             assert!(tokio::time::Instant::now() < deadline);
             time::sleep(Duration::from_millis(15)).await;
@@ -2277,7 +2402,7 @@ mod tests {
         srv_a.forward_crossing_bullets().await;
         srv_a.process_overlap_and_handoffs(Instant::now()).await;
         assert!(srv_a.world.bullets.is_empty());
-        assert_eq!(srv_a.world.ghost_bullets().len(), 1);
+        assert_eq!(srv_a.world.ghost_bullets().count(), 1);
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         while srv_b.world.bullets.is_empty() {
@@ -2288,7 +2413,7 @@ mod tests {
         srv_b.process_overlap_and_handoffs(Instant::now()).await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while srv_a.world.ghost_bullets().is_empty() {
+        while !srv_a.world.has_ghost_bullets() {
             drain_mesh(&mut srv_a).await;
             assert!(tokio::time::Instant::now() < deadline);
             time::sleep(Duration::from_millis(15)).await;
@@ -2300,14 +2425,14 @@ mod tests {
         srv_b.process_overlap_and_handoffs(Instant::now()).await;
         time::sleep(Duration::from_millis(30)).await;
         drain_mesh(&mut srv_a).await;
-        assert_eq!(srv_a.world.ghost_bullets().len(), 1);
+        assert_eq!(srv_a.world.ghost_bullets().count(), 1);
 
         // 4. Bullet exits outer ghost-visibility margin (x > GHOST_MAX_X) -> ghost cleared on A!
         srv_b.world.bullets[0].pos.x = simulation::config::arena::GHOST_MAX_X + 20.0;
         srv_b.process_overlap_and_handoffs(Instant::now()).await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while !srv_a.world.ghost_bullets().is_empty() {
+        while srv_a.world.has_ghost_bullets() {
             drain_mesh(&mut srv_a).await;
             assert!(tokio::time::Instant::now() < deadline);
             time::sleep(Duration::from_millis(15)).await;
@@ -2318,9 +2443,9 @@ mod tests {
     #[tokio::test]
     async fn leader_crash_triggers_bully_promotion_and_orphaned_sector_takeover() {
         let (mut master, info_m) =
-            spawn_test_node_with_role(3, SectorId::SectorA, NodeRole::Matchmaster).await;
+            spawn_test_node_with_role(3, DEFAULT_REGION_A, NodeRole::Matchmaster).await;
         let (mut worker, info_w) =
-            spawn_test_node_with_role(2, SectorId::SectorB, NodeRole::Worker).await;
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Worker).await;
 
         worker.mesh.ensure_connected(info_m.clone()).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -2335,7 +2460,7 @@ mod tests {
 
         // Wait until worker receives topology and a SectorA checkpoint from the Matchmaster.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while worker.membership.primary_for(SectorId::SectorA) != Some(info_m.node_id) {
+        while worker.membership.primary_for(DEFAULT_REGION_A) != Some(info_m.node_id) {
             drain_mesh(&mut worker).await;
             assert!(tokio::time::Instant::now() < deadline);
             time::sleep(Duration::from_millis(15)).await;
@@ -2344,14 +2469,14 @@ mod tests {
         let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client_addr = client_sock.local_addr().unwrap();
         let tank_id = master.world.spawn_tank_at(55, Vec2::new(250.0, 400.0)).id;
-        master.tank_sectors.insert(tank_id, SectorId::SectorA);
+        master.tank_regions.insert(tank_id, DEFAULT_REGION_A);
         master
             .clients
             .insert_transferred(client_addr, tank_id, Instant::now());
         master.replicate_checkpoints().await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while worker.checkpoints.get(SectorId::SectorA).is_none() {
+        while worker.checkpoints.get(DEFAULT_REGION_A).is_none() {
             drain_mesh(&mut worker).await;
             assert!(tokio::time::Instant::now() < deadline);
             time::sleep(Duration::from_millis(15)).await;
@@ -2364,7 +2489,7 @@ mod tests {
 
         assert_eq!(worker.self_info.read().await.role, NodeRole::Matchmaster);
         assert_eq!(worker.membership.leader_id, Some(info_w.node_id));
-        assert!(worker.owned_sectors.contains(&SectorId::SectorA));
+        assert!(worker.owned_regions.contains(&DEFAULT_REGION_A));
         assert!(worker.world.tank(tank_id).is_some());
 
         let mut buf = [0u8; 512];
@@ -2378,7 +2503,7 @@ mod tests {
             Packet::RedirectShard {
                 tank_id,
                 new_udp_addr: info_w.udp_addr,
-                sector: SectorId::SectorA,
+                region_id: DEFAULT_REGION_A,
             }
         );
     }
@@ -2386,9 +2511,9 @@ mod tests {
     #[tokio::test]
     async fn higher_id_rejoin_reclaims_matchmaster_on_topology_update() {
         let (mut low_leader, info_low) =
-            spawn_test_node_with_role(2, SectorId::SectorA, NodeRole::Matchmaster).await;
+            spawn_test_node_with_role(2, DEFAULT_REGION_A, NodeRole::Matchmaster).await;
         let (mut high_rejoin, info_high) =
-            spawn_test_node_with_role(5, SectorId::SectorB, NodeRole::Worker).await;
+            spawn_test_node_with_role(5, DEFAULT_REGION_B, NodeRole::Worker).await;
 
         high_rejoin.mesh.ensure_connected(info_low.clone()).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -2422,11 +2547,11 @@ mod tests {
     #[tokio::test]
     async fn standby_node_redirects_udp_join_and_input_without_spawning_tank() {
         let (mut active, info_active) =
-            spawn_test_node_with_role(1, SectorId::SectorA, NodeRole::Matchmaster).await;
+            spawn_test_node_with_role(1, DEFAULT_REGION_A, NodeRole::Matchmaster).await;
         let (mut standby, _info_standby) =
-            spawn_test_node_with_role(2, SectorId::SectorB, NodeRole::Worker).await;
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Worker).await;
         // Put node #2 into Standby (0 owned sectors).
-        standby.owned_sectors.clear();
+        standby.owned_regions.clear();
 
         standby.mesh.ensure_connected(info_active.clone()).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -2437,7 +2562,7 @@ mod tests {
             time::sleep(Duration::from_millis(20)).await;
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while standby.membership.primary_for(SectorId::SectorA) != Some(info_active.node_id) {
+        while standby.membership.primary_for(DEFAULT_REGION_A) != Some(info_active.node_id) {
             drain_mesh(&mut active).await;
             drain_mesh(&mut standby).await;
             assert!(tokio::time::Instant::now() < deadline);
@@ -2461,7 +2586,7 @@ mod tests {
             Packet::RedirectShard {
                 tank_id: 0,
                 new_udp_addr: info_active.udp_addr,
-                sector: SectorId::SectorA,
+                region_id: DEFAULT_REGION_A,
             }
         );
 
@@ -2487,7 +2612,7 @@ mod tests {
             Packet::RedirectShard {
                 tank_id: 0,
                 new_udp_addr: info_active.udp_addr,
-                sector: SectorId::SectorA,
+                region_id: DEFAULT_REGION_A,
             }
         );
     }
@@ -2495,7 +2620,7 @@ mod tests {
     #[tokio::test]
     async fn debug_subscriber_receives_telemetry_without_spawning_tank_and_times_out() {
         let (mut srv, _info) =
-            spawn_test_node_with_role(7, SectorId::SectorA, NodeRole::Matchmaster).await;
+            spawn_test_node_with_role(7, DEFAULT_REGION_A, NodeRole::Matchmaster).await;
         srv.client_timeout = Duration::from_millis(80);
         srv.world.spawn_tank_at(10, Vec2::new(300.0, 400.0));
 
@@ -2518,7 +2643,10 @@ mod tests {
             Packet::DebugShardSnap(snap) => {
                 assert_eq!(snap.node_id, 7);
                 assert_eq!(snap.role, NodeRole::Matchmaster);
-                assert_eq!(snap.owned_sectors, vec![SectorId::SectorA]);
+                assert_eq!(
+                    snap.owned_regions.iter().map(|r| r.id).collect::<Vec<_>>(),
+                    vec![DEFAULT_REGION_A]
+                );
                 assert_eq!(snap.authoritative_tanks.len(), 1);
                 assert_eq!(snap.connected_client_count, 0);
             }
