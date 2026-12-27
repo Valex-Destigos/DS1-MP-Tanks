@@ -93,9 +93,10 @@ impl ClientState {
         }
     }
 
-    /// Records the server-assigned tank ID owned by this client.
-    pub fn assign_local_tank(&mut self, id: u32) {
+    /// Records the server-assigned tank ID and owning sector for this client.
+    pub fn assign_local_tank(&mut self, id: u32, sector: protocol::SectorId) {
         self.local_tank_id = Some(id);
+        self.current_sector = Some(sector);
     }
 
     /// Reconciles the local mirror against an authoritative server snapshot.
@@ -166,7 +167,8 @@ mod tests {
     #[test]
     fn apply_snapshot_updates_and_drops_stale_ticks() {
         let mut state = ClientState::new();
-        state.assign_local_tank(1);
+        state.assign_local_tank(1, protocol::SectorId::SectorA);
+        assert_eq!(state.current_sector, Some(protocol::SectorId::SectorA));
 
         state.apply_snapshot(ServerSnapshot {
             tick: 5,

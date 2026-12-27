@@ -285,7 +285,13 @@ impl ShardServer {
             let label = world.tank(tank_id).map_or("?", |t| t.name.as_str());
             println!("Client {addr} joined as {label} (tank #{tank_id})");
         }
-        self.send_packet(&Packet::AssignTank(tank_id), addr).await;
+        let sector = self
+            .tank_sectors
+            .get(&tank_id)
+            .copied()
+            .unwrap_or(primary_sector);
+        self.send_packet(&Packet::AssignTank { tank_id, sector }, addr)
+            .await;
     }
 
     async fn handle_resume_tank(&mut self, addr: SocketAddr, tank_id: u32, name: String) {
@@ -299,7 +305,14 @@ impl ShardServer {
         if !name.is_empty() {
             self.world.set_tank_name(tank_id, &name);
         }
-        self.send_packet(&Packet::AssignTank(tank_id), addr).await;
+        let primary_sector = self.primary_sector().await;
+        let sector = self
+            .tank_sectors
+            .get(&tank_id)
+            .copied()
+            .unwrap_or(primary_sector);
+        self.send_packet(&Packet::AssignTank { tank_id, sector }, addr)
+            .await;
     }
 
     async fn handle_input(&mut self, addr: SocketAddr, frame: InputFrame) {
@@ -330,7 +343,13 @@ impl ShardServer {
 
         if joined {
             println!("Client {addr} joined as tank #{tank_id}");
-            self.send_packet(&Packet::AssignTank(tank_id), addr).await;
+            let sector = self
+                .tank_sectors
+                .get(&tank_id)
+                .copied()
+                .unwrap_or(primary_sector);
+            self.send_packet(&Packet::AssignTank { tank_id, sector }, addr)
+                .await;
         }
     }
 
@@ -1117,9 +1136,16 @@ impl ShardServer {
             .map(|(addr, session)| (addr, session.tank_id))
             .collect();
 
+        let primary_sector = self.primary_sector().await;
         for (addr, tank_id) in recipients {
             if resend_assignment {
-                self.send_packet(&Packet::AssignTank(tank_id), addr).await;
+                let sector = self
+                    .tank_sectors
+                    .get(&tank_id)
+                    .copied()
+                    .unwrap_or(primary_sector);
+                self.send_packet(&Packet::AssignTank { tank_id, sector }, addr)
+                    .await;
             }
             if let Err(err) = self.socket.send_to(&bytes, addr).await {
                 eprintln!("Failed to send snapshot to {addr}: {err}");

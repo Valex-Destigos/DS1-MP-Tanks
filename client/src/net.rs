@@ -120,9 +120,9 @@ impl NetworkClient {
                     state.apply_snapshot(snapshot);
                 }
             }
-            Packet::AssignTank(id) => {
+            Packet::AssignTank { tank_id, sector } => {
                 if src == self.server_addr {
-                    state.assign_local_tank(id);
+                    state.assign_local_tank(tank_id, sector);
                 }
             }
             Packet::RedirectShard {

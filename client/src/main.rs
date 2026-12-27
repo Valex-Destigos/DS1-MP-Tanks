@@ -17,9 +17,9 @@ use macroquad::prelude::*;
 use simulation::config::arena;
 use std::time::Duration;
 
-fn resolve_server_addr(cfg: &net_cfg::ClientConfig) -> String {
+fn resolve_server_addr(cfg: &net_cfg::ClientConfig) -> (String, Option<protocol::SectorId>) {
     if let Some(explicit) = &cfg.server_addr {
-        return explicit.clone();
+        return (explicit.clone(), None);
     }
 
     let mcast = net_cfg::default_multicast_addr();
@@ -34,7 +34,7 @@ fn resolve_server_addr(cfg: &net_cfg::ClientConfig) -> String {
                     chosen.sector.as_str(),
                     chosen.udp_addr
                 );
-                return chosen.udp_addr.to_string();
+                return (chosen.udp_addr.to_string(), Some(chosen.sector));
             }
             eprintln!(
                 "No shards responded on multicast {mcast}; falling back to {}",
@@ -48,7 +48,7 @@ fn resolve_server_addr(cfg: &net_cfg::ClientConfig) -> String {
             );
         }
     }
-    net_cfg::SERVER_ADDR.to_owned()
+    (net_cfg::SERVER_ADDR.to_owned(), None)
 }
 
 fn window_conf() -> Conf {
@@ -68,7 +68,8 @@ async fn main() {
     let mut state = ClientState::new();
     let mut camera = ViewportCamera::new(arena::SPAWN_POS);
     let mut input = InputSampler::new();
-    let server_addr = resolve_server_addr(&client_cfg);
+    let (server_addr, initial_sector) = resolve_server_addr(&client_cfg);
+    state.current_sector = initial_sector;
     let mut network = NetworkClient::connect(&server_addr, client_cfg.player_name)
         .expect("Failed to initialize UDP client socket.");
 

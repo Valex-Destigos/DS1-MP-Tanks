@@ -183,7 +183,10 @@ pub enum Packet {
     Input(InputFrame),
     TankSnap(TankSnapshot),
     ServerSnap(ServerSnapshot),
-    AssignTank(u32),
+    AssignTank {
+        tank_id: u32,
+        sector: SectorId,
+    },
     RedirectShard {
         tank_id: u32,
         new_udp_addr: SocketAddr,
@@ -547,7 +550,10 @@ mod tests {
             Packet::TankSnap(tank1_snap),
             Packet::TankSnap(tank2_snap),
             Packet::ServerSnap(server_snap),
-            Packet::AssignTank(420),
+            Packet::AssignTank {
+                tank_id: 420,
+                sector: SectorId::SectorA,
+            },
         ]
     }
 
