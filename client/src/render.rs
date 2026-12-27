@@ -19,6 +19,7 @@ pub fn render_frame(state: &ClientState, camera: &ViewportCamera, aim_world: Vec
     draw_grid(&view);
     draw_overlap_zone();
     let drawn_obstacles = draw_obstacles(&state.map, camera);
+    draw_powerups(state, camera);
     draw_bullets_and_impacts(state, camera);
     for tank_state in state.tanks.values() {
         let is_local = state.local_tank_id == Some(tank_state.id);
@@ -100,6 +101,25 @@ fn draw_obstacles(map: &WorldMap, camera: &ViewportCamera) -> usize {
     drawn
 }
 
+fn draw_powerups(state: &ClientState, camera: &ViewportCamera) {
+    use protocol::PowerUpKind;
+    use simulation::config::powerup;
+
+    for pu in &state.powerups {
+        if !camera.is_circle_visible(pu.position, powerup::RADIUS) {
+            continue;
+        }
+        let (fill, label) = match pu.kind {
+            PowerUpKind::SpeedBoost => (Color::from_rgba(64, 196, 255, 220), "S"),
+            PowerUpKind::RapidFire => (Color::from_rgba(255, 168, 52, 220), "R"),
+            PowerUpKind::Repair => (Color::from_rgba(88, 224, 118, 220), "+"),
+        };
+        draw_circle(pu.position.x, pu.position.y, powerup::RADIUS, fill);
+        draw_circle_lines(pu.position.x, pu.position.y, powerup::RADIUS, 2.0, WHITE);
+        draw_text(label, pu.position.x - 5.0, pu.position.y + 6.0, 20.0, BLACK);
+    }
+}
+
 fn draw_bullets_and_impacts(state: &ClientState, camera: &ViewportCamera) {
     for b in &state.bullets {
         if camera.is_circle_visible(b.position, bullet::RADIUS) {
@@ -170,7 +190,25 @@ fn draw_tank(tank_state: &RenderTank, is_local: bool) {
     draw_tracks(tank_state, forward, right);
     draw_hull(tank_state, forward, colors);
     draw_turret(tank_state, colors);
+    draw_hp_bar(tank_state);
     draw_name_tag(tank_state, is_local);
+}
+
+fn draw_hp_bar(tank_state: &RenderTank) {
+    let ratio = (tank_state.hp as f32 / tank::MAX_HP as f32).clamp(0.0, 1.0);
+    let w = 42.0;
+    let h = 5.0;
+    let x = tank_state.pos.x - w * 0.5;
+    let y = tank_state.pos.y - 26.0;
+    let fill = if ratio > 0.5 {
+        Color::from_rgba(82, 214, 108, 235)
+    } else if ratio > 0.25 {
+        Color::from_rgba(240, 192, 62, 235)
+    } else {
+        Color::from_rgba(228, 76, 68, 235)
+    };
+    draw_rectangle(x, y, w, h, Color::from_rgba(12, 16, 22, 210));
+    draw_rectangle(x, y, w * ratio, h, fill);
 }
 
 fn draw_tracks(tank_state: &RenderTank, forward: Vec2, right: Vec2) {
@@ -336,12 +374,32 @@ fn draw_hud(state: &ClientState, drawn_obstacles: usize) {
         ),
     };
 
+    let top_scores = if state.scores.is_empty() {
+        "Scores: none yet".to_owned()
+    } else {
+        let mut sorted = state.scores.clone();
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let entries: Vec<String> = sorted
+            .iter()
+            .take(4)
+            .map(|(id, score)| {
+                let name = state
+                    .tanks
+                    .get(id)
+                    .map_or_else(|| format!("#{id}"), |t| t.name.clone());
+                format!("{name}: {score}")
+            })
+            .collect();
+        format!("Scores: {}", entries.join(" | "))
+    };
+
     let lines = [
         format!("FPS: {} | {tick_text}", get_fps()),
         tank_text,
-        format!("Bullets alive: {}", state.bullets.len()),
+        top_scores,
         format!(
-            "Obstacles in viewport: {drawn_obstacles} / {}",
+            "Bullets: {} | Obstacles: {drawn_obstacles}/{}",
+            state.bullets.len(),
             state.map.total_obstacles()
         ),
         "WASD/Arrows: drive | Mouse: aim | LMB/Space: fire | Esc: quit".to_owned(),

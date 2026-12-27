@@ -4,13 +4,16 @@ use crate::config::net;
 use crate::discovery::ClusterDirectory;
 use crate::mesh::{MeshEvent, ShardMeshHandle};
 use crate::session::ClientRegistry;
-use matchmaster::config::{checkpoint as cp_cfg, election as election_cfg, health as health_cfg};
+use matchmaster::config::{
+    checkpoint as cp_cfg, election as election_cfg, health as health_cfg, sequencer as seq_cfg,
+};
 use matchmaster::{
-    BullyAction, BullyElection, CheckpointStore, ClusterMembership, HeartbeatTracker,
+    BullyAction, BullyElection, CheckpointStore, ClusterMembership, EventHoldbackQueue,
+    HeartbeatTracker, TotalOrderSequencer,
 };
 use protocol::{
-    ClusterNodeInfo, InputFrame, NodeId, NodeRole, Packet, SectorCheckpoint, SectorId,
-    ShardMeshMessage, TankTransferState,
+    ClusterNodeInfo, EventId, GameEvent, InputFrame, NodeId, NodeRole, Packet, SectorCheckpoint,
+    SectorId, SequencedEvent, ShardMeshMessage, TankTransferState,
 };
 use simulation::{World, sector};
 use std::collections::{HashMap, HashSet};
@@ -66,6 +69,12 @@ pub struct ShardServer {
     excluded_leaders: HashSet<NodeId>,
     /// Earliest time to trigger an initial election if no leader has been discovered yet.
     initial_election_at: Option<Instant>,
+    /// Matchmaster-side total-order event sequencer with history buffer and ack tracking.
+    sequencer: TotalOrderSequencer,
+    /// Worker-side hold-back queue ensuring gap-free sequential event delivery.
+    holdback: EventHoldbackQueue,
+    /// Monotonic local sequence counter for minting globally unique [`EventId`]s.
+    next_local_event_seq: u64,
 }
 
 impl ShardServer {
@@ -124,6 +133,9 @@ impl ShardServer {
             bully: BullyElection::new(info.node_id),
             excluded_leaders: HashSet::new(),
             initial_election_at,
+            sequencer: TotalOrderSequencer::new(info.node_id),
+            holdback: EventHoldbackQueue::new(),
+            next_local_event_seq: 1,
         })
     }
 
@@ -154,6 +166,10 @@ impl ShardServer {
         ));
         election_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+        let mut retransmit_interval =
+            time::interval(Duration::from_millis(seq_cfg::ACK_RETRANSMIT_INTERVAL_MS));
+        retransmit_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
         loop {
             tokio::select! {
                 recv = self.socket.recv_from(&mut self.buf) => {
@@ -177,6 +193,9 @@ impl ShardServer {
                 }
                 _ = election_interval.tick() => {
                     self.poll_election(Instant::now()).await;
+                }
+                _ = retransmit_interval.tick() => {
+                    self.retransmit_unacked_events(Instant::now()).await;
                 }
                 _ = tick_interval.tick() => {
                     self.step_and_broadcast().await;
@@ -410,6 +429,8 @@ impl ShardServer {
                     self.health.set_leader(None, now);
                     self.leader_suspected = None;
                     self.initial_election_at = None;
+                    self.sequencer
+                        .reset_for_leader(my_info.node_id, self.holdback.last_delivered_seq() + 1);
                     self.membership.recompute_backups();
                     self.broadcast_topology().await;
                 }
@@ -444,6 +465,7 @@ impl ShardServer {
             "Matchmaster detected crash of worker #{crashed_id} (timeout {} ms)",
             health_cfg::FAILURE_TIMEOUT_MS
         );
+        self.sequencer.remove_worker(crashed_id);
         let my_id = self.self_info.read().await.node_id;
         let reassigned = self.membership.reassign_failed_node(crashed_id);
         for assignment in &reassigned {
@@ -541,6 +563,9 @@ impl ShardServer {
                 sector,
             };
             self.send_packet(&redirect, addr).await;
+        }
+        for missed in self.holdback.committed_after(cp.last_committed_event_seq) {
+            self.world.apply_game_event(&missed.event);
         }
         println!(
             "Recovered sector {} from checkpoint tick {} ({} tank(s))",
@@ -661,6 +686,127 @@ impl ShardServer {
                         .on_coordinator(leader_id, &alive, &self.excluded_leaders, now);
                 self.apply_bully_actions(actions, now).await;
             }
+            ShardMeshMessage::ProposeEvent { event_id, event } => {
+                if self.self_info.read().await.role == NodeRole::Matchmaster {
+                    self.sequence_and_broadcast(event_id, event, Instant::now())
+                        .await;
+                }
+            }
+            ShardMeshMessage::OrderedEvent(ev) => {
+                self.handle_ordered_event(from, ev).await;
+            }
+            ShardMeshMessage::EventAck { seq, worker_id } => {
+                self.sequencer.record_ack(seq, worker_id);
+            }
+            ShardMeshMessage::EventNack {
+                missing_from_seq,
+                worker_id,
+            } => {
+                if self.self_info.read().await.role == NodeRole::Matchmaster {
+                    for ev in self.sequencer.events_from(missing_from_seq) {
+                        let _ = self
+                            .mesh
+                            .send_to_node(worker_id, ShardMeshMessage::OrderedEvent(ev))
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn propose_pending_events(&mut self) {
+        let events = self.world.take_pending_events();
+        if events.is_empty() {
+            return;
+        }
+        let my_info = self.self_info.read().await.clone();
+        for event in events {
+            let event_id = EventId {
+                origin_node: my_info.node_id,
+                local_seq: self.next_local_event_seq,
+            };
+            self.next_local_event_seq += 1;
+
+            if my_info.role == NodeRole::Matchmaster {
+                self.sequence_and_broadcast(event_id, event, Instant::now())
+                    .await;
+            } else if let Some(leader_id) = self.membership.leader_id {
+                let msg = ShardMeshMessage::ProposeEvent { event_id, event };
+                let _ = self.mesh.send_to_node(leader_id, msg).await;
+            } else {
+                // Standalone single-node fallback before a cluster leader exists.
+                self.world.apply_game_event(&event);
+            }
+        }
+    }
+
+    async fn sequence_and_broadcast(&mut self, event_id: EventId, event: GameEvent, now: Instant) {
+        let my_id = self.self_info.read().await.node_id;
+        let recipients: Vec<NodeId> = self
+            .mesh
+            .connected_peers()
+            .await
+            .into_iter()
+            .map(|p| p.node_id)
+            .filter(|&id| id != my_id)
+            .collect();
+
+        let sequenced = self
+            .sequencer
+            .sequence_event(event_id, event, &recipients, now);
+        self.apply_delivered_event(sequenced);
+
+        let msg = ShardMeshMessage::OrderedEvent(sequenced);
+        for worker_id in recipients {
+            let _ = self.mesh.send_to_node(worker_id, msg.clone()).await;
+        }
+    }
+
+    async fn handle_ordered_event(&mut self, from: NodeId, ev: SequencedEvent) {
+        let my_id = self.self_info.read().await.node_id;
+        let ack = ShardMeshMessage::EventAck {
+            seq: ev.seq,
+            worker_id: my_id,
+        };
+        let _ = self.mesh.send_to_node(from, ack).await;
+        self.apply_delivered_event(ev);
+
+        if let Some(missing_from_seq) = self.last_missing_seq(ev.seq) {
+            let nack = ShardMeshMessage::EventNack {
+                missing_from_seq,
+                worker_id: my_id,
+            };
+            let _ = self.mesh.send_to_node(from, nack).await;
+        }
+    }
+
+    fn apply_delivered_event(&mut self, ev: SequencedEvent) {
+        let result = self.holdback.receive(ev);
+        for ready in result.delivered {
+            self.world.apply_game_event(&ready.event);
+            self.last_committed_event_seq = ready.seq;
+        }
+    }
+
+    fn last_missing_seq(&self, received_seq: u64) -> Option<u64> {
+        let expected = self.holdback.last_delivered_seq() + 1;
+        if received_seq > expected {
+            Some(expected)
+        } else {
+            None
+        }
+    }
+
+    async fn retransmit_unacked_events(&mut self, now: Instant) {
+        if self.self_info.read().await.role != NodeRole::Matchmaster {
+            return;
+        }
+        let interval = Duration::from_millis(seq_cfg::ACK_RETRANSMIT_INTERVAL_MS);
+        for (worker_id, ev) in self.sequencer.due_retransmissions(now, interval) {
+            let _ = self
+                .mesh
+                .send_to_node(worker_id, ShardMeshMessage::OrderedEvent(ev))
+                .await;
         }
     }
 
@@ -686,6 +832,7 @@ impl ShardServer {
 
         self.world.step(net::TICK_DT);
 
+        self.propose_pending_events().await;
         self.process_overlap_and_handoffs(now).await;
         self.forward_crossing_bullets().await;
 
@@ -1244,5 +1391,116 @@ mod tests {
         }
         assert_eq!(n3.self_info.read().await.role, NodeRole::Matchmaster);
         assert_eq!(n2.self_info.read().await.role, NodeRole::Worker);
+    }
+
+    #[tokio::test]
+    async fn total_order_sequencer_orders_concurrent_events_and_retransmits() {
+        let (mut master, info_m) =
+            spawn_test_node_with_role(3, SectorId::SectorB, NodeRole::Matchmaster).await;
+        let (mut w1, info_w1) =
+            spawn_test_node_with_role(1, SectorId::SectorA, NodeRole::Worker).await;
+        let (mut w2, info_w2) =
+            spawn_test_node_with_role(2, SectorId::SectorB, NodeRole::Worker).await;
+
+        w1.mesh.ensure_connected(info_m.clone()).await;
+        w2.mesh.ensure_connected(info_m.clone()).await;
+        w1.mesh.ensure_connected(info_w2.clone()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.mesh.connected_peers().await.len() < 2
+            || w1.mesh.connected_peers().await.len() < 2
+            || w2.mesh.connected_peers().await.len() < 2
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        drain_mesh(&mut master).await;
+        drain_mesh(&mut w1).await;
+        drain_mesh(&mut w2).await;
+
+        // Both workers propose concurrent events (eliminations for different killers).
+        let id_a = EventId {
+            origin_node: info_w1.node_id,
+            local_seq: 1,
+        };
+        let id_b = EventId {
+            origin_node: info_w2.node_id,
+            local_seq: 1,
+        };
+        w1.mesh
+            .send_to_node(
+                info_m.node_id,
+                ShardMeshMessage::ProposeEvent {
+                    event_id: id_a,
+                    event: GameEvent::TankEliminated {
+                        victim_id: 20,
+                        killer_id: 10,
+                    },
+                },
+            )
+            .await;
+        w2.mesh
+            .send_to_node(
+                info_m.node_id,
+                ShardMeshMessage::ProposeEvent {
+                    event_id: id_b,
+                    event: GameEvent::TankEliminated {
+                        victim_id: 10,
+                        killer_id: 20,
+                    },
+                },
+            )
+            .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while w1.last_committed_event_seq < 2
+            || w2.last_committed_event_seq < 2
+            || master.sequencer.pending_ack_count() > 0
+        {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut w1).await;
+            drain_mesh(&mut w2).await;
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "sequencer did not converge (w1={}, w2={}, pending={})",
+                w1.last_committed_event_seq,
+                w2.last_committed_event_seq,
+                master.sequencer.pending_ack_count()
+            );
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // All 3 nodes have identical committed sequence & scores.
+        assert_eq!(master.holdback.last_delivered_seq(), 2);
+        assert_eq!(w1.world.scores, master.world.scores);
+        assert_eq!(w2.world.scores, master.world.scores);
+        assert_eq!(w1.world.scores.get(&10), Some(&1));
+        assert_eq!(w1.world.scores.get(&20), Some(&1));
+
+        // Verify missing ack triggers retransmission over TCP.
+        let id_c = EventId {
+            origin_node: info_m.node_id,
+            local_seq: 99,
+        };
+        let t0 = Instant::now();
+        master
+            .sequence_and_broadcast(id_c, GameEvent::MatchStateChanged { active: false }, t0)
+            .await;
+        assert_eq!(master.sequencer.pending_ack_count(), 1);
+        master
+            .retransmit_unacked_events(
+                t0 + Duration::from_millis(seq_cfg::ACK_RETRANSMIT_INTERVAL_MS + 10),
+            )
+            .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while w1.last_committed_event_seq < 3 || w2.last_committed_event_seq < 3 {
+            drain_mesh(&mut w1).await;
+            drain_mesh(&mut w2).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!w1.world.match_active);
+        assert!(!w2.world.match_active);
     }
 }

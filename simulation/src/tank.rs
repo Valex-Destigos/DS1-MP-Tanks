@@ -1,11 +1,11 @@
 //! Authoritative tank kinematics and cannon firing logic.
 
-use crate::config::{bullet, tank};
+use crate::config::{bullet, powerup, tank};
 use crate::map::WorldMap;
 use crate::physics::shortest_angle_diff;
 use crate::world::Bullet;
 use glam::Vec2;
-use protocol::{InputFrame, TankSnapshot, TankTransferState};
+use protocol::{InputFrame, PowerUpKind, TankSnapshot, TankTransferState};
 use std::f32::consts::TAU;
 
 /// Authoritative tank entity using non-holonomic bidirectional tread kinematics.
@@ -24,6 +24,10 @@ pub struct Tank {
     pub reversing: bool,
     pub left_tread_phase: f32,
     pub right_tread_phase: f32,
+    pub hp: u8,
+    pub respawn_timer: f32,
+    speed_boost_timer: f32,
+    rapid_fire_timer: f32,
     fire_cooldown: f32,
 }
 
@@ -41,12 +45,66 @@ impl Tank {
             reversing: false,
             left_tread_phase: 0.0,
             right_tread_phase: 0.0,
+            hp: tank::MAX_HP,
+            respawn_timer: 0.0,
+            speed_boost_timer: 0.0,
+            rapid_fire_timer: 0.0,
             fire_cooldown: 0.0,
+        }
+    }
+
+    /// Returns `true` when the tank has HP remaining and is active in the arena.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.hp > 0
+    }
+
+    /// Applies damage to the tank. Returns `true` if this hit eliminated it.
+    pub fn apply_damage(&mut self, amount: u8) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
+        self.hp = self.hp.saturating_sub(amount);
+        if self.hp == 0 {
+            self.linear_speed = 0.0;
+            self.respawn_timer = tank::RESPAWN_DELAY_SECS;
+            return true;
+        }
+        false
+    }
+
+    /// Restores the tank to full health at `spawn`.
+    pub fn respawn_at(&mut self, spawn: Vec2) {
+        self.pos = spawn;
+        self.hp = tank::MAX_HP;
+        self.respawn_timer = 0.0;
+        self.linear_speed = 0.0;
+        self.speed_boost_timer = 0.0;
+        self.rapid_fire_timer = 0.0;
+    }
+
+    /// Applies a collected power-up buff to this tank.
+    pub fn apply_powerup(&mut self, kind: PowerUpKind) {
+        match kind {
+            PowerUpKind::SpeedBoost => self.speed_boost_timer = powerup::DURATION_SECS,
+            PowerUpKind::RapidFire => self.rapid_fire_timer = powerup::DURATION_SECS,
+            PowerUpKind::Repair => {
+                self.hp = self
+                    .hp
+                    .saturating_add(powerup::REPAIR_AMOUNT)
+                    .min(tank::MAX_HP);
+            }
         }
     }
 
     /// Updates tank steering, tread-aligned movement, collisions, and turret aim.
     pub fn update(&mut self, move_dir: Vec2, aim_world: Option<Vec2>, map: &WorldMap, dt: f32) {
+        self.speed_boost_timer = (self.speed_boost_timer - dt).max(0.0);
+        self.rapid_fire_timer = (self.rapid_fire_timer - dt).max(0.0);
+        if !self.is_alive() {
+            return;
+        }
+
         let (target_speed, turn_step) = self.steer_and_target_speed(move_dir, dt);
         self.accelerate_toward(target_speed, dt);
 
@@ -63,10 +121,15 @@ impl Tank {
 
     /// Attempts to spawn a projectile if the cannon cooldown has elapsed.
     pub fn try_fire(&mut self) -> Option<Bullet> {
-        if self.fire_cooldown > 0.0 {
+        if !self.is_alive() || self.fire_cooldown > 0.0 {
             return None;
         }
-        self.fire_cooldown = bullet::FIRE_COOLDOWN;
+        let cooldown_scale = if self.rapid_fire_timer > 0.0 {
+            powerup::RAPID_FIRE_MULTIPLIER
+        } else {
+            1.0
+        };
+        self.fire_cooldown = bullet::FIRE_COOLDOWN * cooldown_scale;
         let dir = Vec2::from_angle(self.aim_angle);
         Some(Bullet {
             owner_id: self.id,
@@ -86,6 +149,7 @@ impl Tank {
             position: self.pos,
             rotation: self.hull_angle,
             aim_angle: self.aim_angle,
+            hp: self.hp,
         }
     }
 
@@ -104,6 +168,7 @@ impl Tank {
             left_tread_phase: self.left_tread_phase,
             right_tread_phase: self.right_tread_phase,
             fire_cooldown: self.fire_cooldown,
+            hp: self.hp,
             last_input,
         }
     }
@@ -122,6 +187,10 @@ impl Tank {
             reversing: state.reversing,
             left_tread_phase: state.left_tread_phase,
             right_tread_phase: state.right_tread_phase,
+            hp: state.hp,
+            respawn_timer: 0.0,
+            speed_boost_timer: 0.0,
+            rapid_fire_timer: 0.0,
             fire_cooldown: state.fire_cooldown,
         }
     }
@@ -159,10 +228,15 @@ impl Tank {
         let remaining_error = shortest_angle_diff(self.hull_angle, desired_heading);
         let alignment = remaining_error.cos().max(0.0).powi(2);
 
-        let target_speed = if self.reversing {
-            -tank::MAX_REVERSE_SPEED * alignment
+        let speed_scale = if self.speed_boost_timer > 0.0 {
+            powerup::SPEED_BOOST_MULTIPLIER
         } else {
-            tank::MAX_FORWARD_SPEED * alignment
+            1.0
+        };
+        let target_speed = if self.reversing {
+            -tank::MAX_REVERSE_SPEED * alignment * speed_scale
+        } else {
+            tank::MAX_FORWARD_SPEED * alignment * speed_scale
         };
 
         (target_speed, turn_step)

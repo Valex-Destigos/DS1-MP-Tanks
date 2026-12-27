@@ -50,6 +50,11 @@ pub mod tank {
     /// Number of distinct visual tank color palettes indexed by `color_index`.
     pub const COLOR_PALETTE_COUNT: u8 = 8;
 
+    /// Combat health, damage, and respawn settings.
+    pub const MAX_HP: u8 = 100;
+    pub const BULLET_DAMAGE: u8 = 34;
+    pub const RESPAWN_DELAY_SECS: f32 = 2.0;
+
     pub const HULL_SIZE: Vec2 = Vec2::new(42.0, 26.0);
     pub const TREAD_SIZE: Vec2 = Vec2::new(48.0, 10.0);
     pub const TREAD_LATERAL_OFFSET: f32 = 15.0;
@@ -71,4 +76,24 @@ pub mod bullet {
 /// Numerical tolerance constants for 2D collision math.
 pub mod physics {
     pub const DISTANCE_EPSILON_SQ: f32 = 1e-6;
+}
+
+/// Symmetric arena power-up pad locations and buff durations.
+pub mod powerup {
+    use super::*;
+    use protocol::PowerUpKind;
+
+    pub const RADIUS: f32 = 18.0;
+    pub const DURATION_SECS: f32 = 6.0;
+    pub const SPEED_BOOST_MULTIPLIER: f32 = 1.45;
+    pub const RAPID_FIRE_MULTIPLIER: f32 = 0.5;
+    pub const REPAIR_AMOUNT: u8 = 50;
+
+    /// Initial symmetric power-up spawns across Sector A and Sector B.
+    pub const INITIAL_PADS: [(u32, Vec2, PowerUpKind); 4] = [
+        (1, Vec2::new(500.0, 700.0), PowerUpKind::SpeedBoost),
+        (2, Vec2::new(1500.0, 700.0), PowerUpKind::SpeedBoost),
+        (3, Vec2::new(1000.0, 320.0), PowerUpKind::Repair),
+        (4, Vec2::new(1000.0, 1080.0), PowerUpKind::RapidFire),
+    ];
 }

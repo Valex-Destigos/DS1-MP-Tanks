@@ -1,13 +1,13 @@
 //! Authoritative tick-driven simulation world, projectiles, and snapshot generation.
 
-use crate::config::{arena, bullet};
+use crate::config::{arena, bullet, powerup, tank};
 use crate::map::WorldMap;
 use crate::sector;
 use crate::tank::Tank;
 use glam::Vec2;
 use protocol::{
-    BulletSnapshot, BulletTransfer, ImpactSnapshot, InputFrame, NodeId, SectorId, ServerSnapshot,
-    TankTransferState,
+    BulletSnapshot, BulletTransfer, GameEvent, ImpactSnapshot, InputFrame, NodeId, PowerUpKind,
+    PowerUpSnapshot, SectorId, ServerSnapshot, TankTransferState,
 };
 use std::collections::{BTreeMap, HashSet};
 
@@ -75,6 +75,10 @@ pub struct World {
     ghost_tanks: BTreeMap<u32, (Tank, Option<InputFrame>)>,
     pub bullets: Vec<Bullet>,
     pub impacts: Vec<Impact>,
+    pub powerups: BTreeMap<u32, (Vec2, PowerUpKind)>,
+    pub scores: BTreeMap<u32, u32>,
+    pub match_active: bool,
+    pending_events: Vec<GameEvent>,
     next_tank_id: u32,
 }
 
@@ -90,6 +94,10 @@ impl World {
     /// Creates a new simulation world with the deterministic arena map.
     #[must_use]
     pub fn new() -> Self {
+        let mut powerups = BTreeMap::new();
+        for (id, pos, kind) in powerup::INITIAL_PADS {
+            powerups.insert(id, (pos, kind));
+        }
         Self {
             tick: 0,
             map: WorldMap::generate(arena::SPAWN_POS),
@@ -98,6 +106,10 @@ impl World {
             ghost_tanks: BTreeMap::new(),
             bullets: Vec::new(),
             impacts: Vec::new(),
+            powerups,
+            scores: BTreeMap::new(),
+            match_active: true,
+            pending_events: Vec::new(),
             next_tank_id: arena::INITIAL_TANK_ID,
         }
     }
@@ -270,6 +282,51 @@ impl World {
         self.inputs.insert(id, input);
     }
 
+    /// Drains game-critical events generated during recent simulation ticks
+    /// so the shard server can propose them to the Matchmaster total-order sequencer.
+    pub fn take_pending_events(&mut self) -> Vec<GameEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    /// Deterministically applies a totally ordered [`GameEvent`] from the sequencer.
+    pub fn apply_game_event(&mut self, event: &GameEvent) {
+        match *event {
+            GameEvent::TankEliminated {
+                victim_id,
+                killer_id,
+            } => {
+                *self.scores.entry(killer_id).or_insert(0) += 1;
+                if let Some(victim) = self.tanks.get_mut(&victim_id) {
+                    victim.hp = 0;
+                    victim.linear_speed = 0.0;
+                    if victim.respawn_timer <= 0.0 {
+                        victim.respawn_timer = tank::RESPAWN_DELAY_SECS;
+                    }
+                }
+            }
+            GameEvent::PowerUpSpawned {
+                powerup_id,
+                position,
+                kind,
+            } => {
+                self.powerups.insert(powerup_id, (position, kind));
+            }
+            GameEvent::PowerUpCollected {
+                powerup_id,
+                tank_id,
+                kind,
+            } => {
+                self.powerups.remove(&powerup_id);
+                if let Some(tank) = self.tanks.get_mut(&tank_id) {
+                    tank.apply_powerup(kind);
+                }
+            }
+            GameEvent::MatchStateChanged { active } => {
+                self.match_active = active;
+            }
+        }
+    }
+
     /// Advances the deterministic simulation by `dt` seconds.
     pub fn step(&mut self, dt: f32) {
         let map = &self.map;
@@ -277,6 +334,15 @@ impl World {
         let inputs = &self.inputs;
 
         for (id, tank) in &mut self.tanks {
+            if !tank.is_alive() {
+                tank.respawn_timer = (tank.respawn_timer - dt).max(0.0);
+                if tank.respawn_timer <= 0.0 {
+                    let idx = (*id as usize) % arena::SPAWN_POINTS.len();
+                    tank.respawn_at(arena::SPAWN_POINTS[idx]);
+                }
+                continue;
+            }
+
             let (move_dir, aim_world, shoot) = match inputs.get(id) {
                 Some(input) => (input.move_dir, Some(input.aim_world), input.shoot),
                 None => (Vec2::ZERO, None, false),
@@ -299,6 +365,7 @@ impl World {
         }
 
         self.step_bullets(dt);
+        self.check_powerup_pickups();
         self.tick += 1;
     }
 
@@ -319,12 +386,21 @@ impl World {
             tanks: merged.into_values().collect(),
             bullets: self.bullets.iter().map(Bullet::to_snapshot).collect(),
             impacts: self.impacts.iter().map(Impact::to_snapshot).collect(),
+            powerups: self
+                .powerups
+                .iter()
+                .map(|(&id, &(position, kind))| PowerUpSnapshot { id, position, kind })
+                .collect(),
+            scores: self.scores.iter().map(|(&id, &s)| (id, s)).collect(),
         }
     }
 
     fn step_bullets(&mut self, dt: f32) {
         let map = &self.map;
         let impacts = &mut self.impacts;
+        let tanks = &mut self.tanks;
+        let pending_events = &mut self.pending_events;
+        let hit_radius_sq = (tank::COLLISION_RADIUS + bullet::RADIUS).powi(2);
 
         self.bullets.retain_mut(|b| {
             b.ttl -= dt;
@@ -332,7 +408,7 @@ impl World {
                 return false;
             }
 
-            // Sub-step high-speed projectiles so they cannot tunnel through thin walls.
+            // Sub-step high-speed projectiles so they cannot tunnel through thin walls or tanks.
             let travel = b.vel * dt;
             let steps = (travel.length() / bullet::RADIUS).ceil().max(1.0) as usize;
             let step_vec = travel / steps as f32;
@@ -346,6 +422,24 @@ impl World {
                     });
                     return false;
                 }
+                for tank in tanks.values_mut() {
+                    if tank.id != b.owner_id
+                        && tank.is_alive()
+                        && b.pos.distance_squared(tank.pos) <= hit_radius_sq
+                    {
+                        impacts.push(Impact {
+                            pos: b.pos,
+                            ttl: bullet::IMPACT_LIFETIME,
+                        });
+                        if tank.apply_damage(tank::BULLET_DAMAGE) {
+                            pending_events.push(GameEvent::TankEliminated {
+                                victim_id: tank.id,
+                                killer_id: b.owner_id,
+                            });
+                        }
+                        return false;
+                    }
+                }
             }
             true
         });
@@ -354,6 +448,28 @@ impl World {
             i.ttl -= dt;
             i.ttl > 0.0
         });
+    }
+
+    fn check_powerup_pickups(&mut self) {
+        let pickup_radius_sq = (tank::COLLISION_RADIUS + powerup::RADIUS).powi(2);
+        let mut collected = Vec::new();
+        for (&powerup_id, &(pos, kind)) in &self.powerups {
+            if let Some(tank) = self
+                .tanks
+                .values()
+                .find(|t| t.is_alive() && t.pos.distance_squared(pos) <= pickup_radius_sq)
+            {
+                collected.push((powerup_id, tank.id, kind));
+            }
+        }
+        for (powerup_id, tank_id, kind) in collected {
+            self.powerups.remove(&powerup_id);
+            self.pending_events.push(GameEvent::PowerUpCollected {
+                powerup_id,
+                tank_id,
+                kind,
+            });
+        }
     }
 }
 
@@ -475,5 +591,47 @@ mod tests {
         let b_id = world.spawn_tank_in_sector(SectorId::SectorB);
         assert!(world.tank(a_id).unwrap().pos.x < arena::SECTOR_SPLIT_X);
         assert!(world.tank(b_id).unwrap().pos.x >= arena::SECTOR_SPLIT_X);
+    }
+
+    #[test]
+    fn combat_eliminations_respawn_and_powerup_events_apply_deterministically() {
+        let mut world = World::new();
+        let killer = world.spawn_tank_at(1, vec2(400.0, 500.0)).id;
+        let victim = world.spawn_tank_at(2, vec2(520.0, 500.0)).id;
+
+        // Three shots (3 * 34 = 102 >= 100 HP) eliminate the victim.
+        for seq in 1..=3 {
+            world.set_input(
+                killer,
+                InputFrame {
+                    seq,
+                    move_dir: Vec2::ZERO,
+                    aim_world: vec2(520.0, 500.0),
+                    shoot: true,
+                },
+            );
+            for _ in 0..10 {
+                world.step(1.0 / 30.0);
+            }
+        }
+
+        let events = world.take_pending_events();
+        assert!(events.contains(&GameEvent::TankEliminated {
+            victim_id: victim,
+            killer_id: killer,
+        }));
+        assert!(!world.tank(victim).unwrap().is_alive());
+
+        for ev in &events {
+            world.apply_game_event(ev);
+        }
+        assert_eq!(world.scores.get(&killer), Some(&1));
+
+        // Advance past respawn delay -> victim respawns with full HP.
+        for _ in 0..70 {
+            world.step(1.0 / 30.0);
+        }
+        assert!(world.tank(victim).unwrap().is_alive());
+        assert_eq!(world.tank(victim).unwrap().hp, tank::MAX_HP);
     }
 }
