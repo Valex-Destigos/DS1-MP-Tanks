@@ -14,7 +14,7 @@ pub mod arena {
     /// Logical shard split along the X axis (no physical wall divider).
     pub const SECTOR_SPLIT_X: f32 = 1000.0;
     /// Half-width of the seamless ghost-replication & handover overlap zone `Z`.
-    pub const HANDOFF_HALF_WIDTH: f32 = 120.0;
+    pub const HANDOFF_HALF_WIDTH: f32 = 240.0;
     pub const HANDOFF_MIN_X: f32 = SECTOR_SPLIT_X - HANDOFF_HALF_WIDTH;
     pub const HANDOFF_MAX_X: f32 = SECTOR_SPLIT_X + HANDOFF_HALF_WIDTH;
 

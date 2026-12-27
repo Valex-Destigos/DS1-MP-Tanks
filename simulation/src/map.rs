@@ -62,11 +62,11 @@ impl WorldMap {
                 radius: 26.0,
             },
             Rock {
-                pos: vec2(780.0, 190.0),
+                pos: vec2(696.0, 190.0),
                 radius: 30.0,
             },
             Rock {
-                pos: vec2(780.0, 1210.0),
+                pos: vec2(696.0, 1210.0),
                 radius: 30.0,
             },
             // Sector B mirrored boulders
@@ -79,11 +79,11 @@ impl WorldMap {
                 radius: 26.0,
             },
             Rock {
-                pos: vec2(1220.0, 190.0),
+                pos: vec2(1304.0, 190.0),
                 radius: 30.0,
             },
             Rock {
-                pos: vec2(1220.0, 1210.0),
+                pos: vec2(1304.0, 1210.0),
                 radius: 30.0,
             },
         ];

@@ -1310,8 +1310,9 @@ mod tests {
         assert!(srv_b.world.tank(tank_id).is_none());
         assert!(srv_b.world.ghost_tank(tank_id).is_some());
 
-        // 2. Move tank past HANDOFF_MAX_X (x = 1130) -> A hands off to B!
-        srv_a.world.tank_mut(tank_id).unwrap().pos.x = 1130.0;
+        // 2. Move tank past HANDOFF_MAX_X -> A hands off to B!
+        srv_a.world.tank_mut(tank_id).unwrap().pos.x =
+            simulation::config::arena::HANDOFF_MAX_X + 10.0;
         srv_a.process_overlap_and_handoffs(Instant::now()).await;
 
         // A deletes authoritative tank and sends RedirectShard to client.
@@ -1344,8 +1345,9 @@ mod tests {
         assert!(srv_b.world.tank(tank_id).is_some());
         assert!(srv_a.world.tank(tank_id).is_none());
 
-        // 4. Move tank past HANDOFF_MIN_X (x = 870) -> B hands back to A!
-        srv_b.world.tank_mut(tank_id).unwrap().pos.x = 870.0;
+        // 4. Move tank past HANDOFF_MIN_X -> B hands back to A!
+        srv_b.world.tank_mut(tank_id).unwrap().pos.x =
+            simulation::config::arena::HANDOFF_MIN_X - 10.0;
         srv_b.process_overlap_and_handoffs(Instant::now()).await;
         assert!(srv_b.world.tank(tank_id).is_none());
         wait_for(&mut srv_a, |s| {
