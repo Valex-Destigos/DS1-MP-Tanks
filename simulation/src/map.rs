@@ -1,36 +1,8 @@
-//! Static arena layout, deterministic obstacle generation, and collision resolution.
+//! Symmetric 3-4 player arena layout and static obstacle collision resolution.
 
-use crate::config::{arena, tank};
+use crate::config::arena;
 use crate::physics::{Rect, resolve_circle_circle, resolve_circle_rect};
 use glam::{Vec2, vec2};
-
-/// Small deterministic SplitMix64 PRNG so server and client generate identical maps
-/// without external RNG or rendering dependencies.
-struct DeterministicRng {
-    state: u64,
-}
-
-impl DeterministicRng {
-    const fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn gen_f32(&mut self) -> f32 {
-        (self.next_u64() >> 40) as f32 / (1u32 << 24) as f32
-    }
-
-    fn gen_range(&mut self, min: f32, max: f32) -> f32 {
-        min + self.gen_f32() * (max - min)
-    }
-}
 
 /// Circular static obstacle.
 #[derive(Clone, Copy, Debug)]
@@ -47,56 +19,76 @@ pub struct WorldMap {
 }
 
 impl WorldMap {
-    /// Generates the deterministic arena layout around `spawn`.
+    /// Generates the balanced, symmetric 2000x1400 arena with a completely clear
+    /// handover overlap zone `x ∈ [HANDOFF_MIN_X, HANDOFF_MAX_X]`.
     #[must_use]
-    pub fn generate(spawn: Vec2) -> Self {
+    pub fn generate(_spawn: Vec2) -> Self {
         let (w, h, t) = (arena::SIZE.x, arena::SIZE.y, arena::BORDER_THICKNESS);
 
         let walls = vec![
-            // Outer arena boundary
+            // Outer arena perimeter
             Rect::new(0.0, 0.0, w, t),
             Rect::new(0.0, h - t, w, t),
             Rect::new(0.0, 0.0, t, h),
             Rect::new(w - t, 0.0, t, h),
-            // Interior cover walls
-            Rect::new(500.0, 300.0, 400.0, 30.0),
-            Rect::new(500.0, 300.0, 30.0, 350.0),
-            Rect::new(1200.0, 700.0, 30.0, 600.0),
-            Rect::new(1400.0, 400.0, 500.0, 30.0),
-            Rect::new(2100.0, 900.0, 30.0, 500.0),
-            Rect::new(2100.0, 1400.0, 450.0, 30.0),
-            Rect::new(700.0, 1500.0, 600.0, 30.0),
-            Rect::new(2400.0, 300.0, 30.0, 350.0),
-            // Center sector divider wall with pass-through gap
-            Rect::new(1485.0, 1100.0, 30.0, 860.0),
+            // Quadrant L-shaped spawn cover (Sector A)
+            Rect::new(360.0, 210.0, 160.0, 28.0),
+            Rect::new(360.0, 210.0, 28.0, 170.0),
+            Rect::new(360.0, 1162.0, 160.0, 28.0),
+            Rect::new(360.0, 1020.0, 28.0, 170.0),
+            // Quadrant L-shaped spawn cover (Sector B, mirrored across x = 1000)
+            Rect::new(1480.0, 210.0, 160.0, 28.0),
+            Rect::new(1612.0, 210.0, 28.0, 170.0),
+            Rect::new(1480.0, 1162.0, 160.0, 28.0),
+            Rect::new(1612.0, 1020.0, 28.0, 170.0),
+            // Mid-sector bunker walls flanking the open center lane
+            Rect::new(680.0, 420.0, 32.0, 180.0),
+            Rect::new(680.0, 800.0, 32.0, 180.0),
+            Rect::new(1288.0, 420.0, 32.0, 180.0),
+            Rect::new(1288.0, 800.0, 32.0, 180.0),
+            // Side lane low-mid horizontal cover
+            Rect::new(220.0, 686.0, 200.0, 28.0),
+            Rect::new(1580.0, 686.0, 200.0, 28.0),
         ];
 
-        let mut map = Self {
-            walls,
-            rocks: Vec::with_capacity(arena::ROCK_COUNT),
-        };
+        let rocks = vec![
+            // Sector A tactical boulders
+            Rock {
+                pos: vec2(560.0, 520.0),
+                radius: 26.0,
+            },
+            Rock {
+                pos: vec2(560.0, 880.0),
+                radius: 26.0,
+            },
+            Rock {
+                pos: vec2(780.0, 190.0),
+                radius: 30.0,
+            },
+            Rock {
+                pos: vec2(780.0, 1210.0),
+                radius: 30.0,
+            },
+            // Sector B mirrored boulders
+            Rock {
+                pos: vec2(1440.0, 520.0),
+                radius: 26.0,
+            },
+            Rock {
+                pos: vec2(1440.0, 880.0),
+                radius: 26.0,
+            },
+            Rock {
+                pos: vec2(1220.0, 190.0),
+                radius: 30.0,
+            },
+            Rock {
+                pos: vec2(1220.0, 1210.0),
+                radius: 30.0,
+            },
+        ];
 
-        let mut rng = DeterministicRng::new(arena::RNG_SEED);
-        let (min_r, max_r) = arena::ROCK_RADIUS_RANGE;
-        let clearance = tank::COLLISION_RADIUS * 2.0;
-
-        for _ in 0..arena::ROCK_PLACEMENT_ATTEMPTS {
-            if map.rocks.len() >= arena::ROCK_COUNT {
-                break;
-            }
-            let radius = rng.gen_range(min_r, max_r);
-            let pos = vec2(
-                rng.gen_range(t + radius, w - t - radius),
-                rng.gen_range(t + radius, h - t - radius),
-            );
-
-            let near_spawn = pos.distance(spawn) < arena::SPAWN_SAFE_RADIUS;
-            if !near_spawn && !map.intersects_circle(pos, radius + clearance) {
-                map.rocks.push(Rock { pos, radius });
-            }
-        }
-
-        map
+        Self { walls, rocks }
     }
 
     /// Returns `true` if a circle at `pos` with `radius` overlaps any wall or rock.
@@ -139,5 +131,52 @@ impl WorldMap {
     #[must_use]
     pub fn total_obstacles(&self) -> usize {
         self.walls.len() + self.rocks.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::tank;
+
+    #[test]
+    fn handoff_overlap_zone_is_completely_clear_of_obstacles() {
+        let map = WorldMap::generate(arena::SPAWN_POS);
+        let overlap_band = Rect::new(
+            arena::HANDOFF_MIN_X,
+            arena::BORDER_THICKNESS + 1.0,
+            arena::HANDOFF_MAX_X - arena::HANDOFF_MIN_X,
+            arena::SIZE.y - 2.0 * arena::BORDER_THICKNESS - 2.0,
+        );
+
+        // Skip the 4 outer boundary walls.
+        for wall in map.walls.iter().skip(4) {
+            assert!(
+                !wall.overlaps(&overlap_band),
+                "interior wall {wall:?} intrudes into overlap zone {overlap_band:?}"
+            );
+        }
+
+        for rock in &map.rocks {
+            let left = rock.pos.x - rock.radius;
+            let right = rock.pos.x + rock.radius;
+            assert!(
+                right < arena::HANDOFF_MIN_X || left > arena::HANDOFF_MAX_X,
+                "rock {rock:?} intrudes into overlap zone [{}, {}]",
+                arena::HANDOFF_MIN_X,
+                arena::HANDOFF_MAX_X
+            );
+        }
+    }
+
+    #[test]
+    fn all_spawn_points_are_obstacle_free() {
+        let map = WorldMap::generate(arena::SPAWN_POS);
+        for spawn in arena::SPAWN_POINTS {
+            assert!(
+                !map.intersects_circle(spawn, tank::COLLISION_RADIUS * 1.5),
+                "spawn point {spawn:?} overlaps an obstacle"
+            );
+        }
     }
 }

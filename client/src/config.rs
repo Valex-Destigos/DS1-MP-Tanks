@@ -43,14 +43,43 @@ pub mod net {
         )
     }
 
-    /// Resolves an explicit target shard server address from CLI arg #1, if provided.
-    ///
-    /// A bare host or IPv4 address (e.g. `"203.0.113.10"`) defaults to `protocol::DEFAULT_SERVER_PORT`.
-    #[must_use]
-    pub fn explicit_server_addr() -> Option<String> {
-        std::env::args()
-            .nth(1)
-            .map(|raw| normalize_server_addr(&raw))
+    /// Parsed client CLI options: optional server endpoint and player display name.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct ClientConfig {
+        pub server_addr: Option<String>,
+        pub player_name: String,
+    }
+
+    impl ClientConfig {
+        /// Parses CLI args from the process environment (`[addr] [--name <NAME>]`).
+        #[must_use]
+        pub fn from_env() -> Self {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            Self::parse_args(&args)
+        }
+
+        /// Parses client CLI args from an explicit slice.
+        #[must_use]
+        pub fn parse_args(args: &[String]) -> Self {
+            let mut cfg = Self::default();
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--name" | "-n" => {
+                        if let Some(name) = args.get(i + 1) {
+                            cfg.player_name = protocol::sanitize_player_name(name, 1);
+                            i += 1;
+                        }
+                    }
+                    other if !other.starts_with('-') && cfg.server_addr.is_none() => {
+                        cfg.server_addr = Some(normalize_server_addr(other));
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            cfg
+        }
     }
 
     pub fn normalize_server_addr(raw: &str) -> String {
@@ -82,6 +111,19 @@ mod tests {
             "203.0.113.10:25565"
         );
     }
+
+    #[test]
+    fn client_config_parses_optional_addr_and_name() {
+        let args = ["192.168.1.5", "--name", "Valkyrie"].map(String::from);
+        let cfg = net::ClientConfig::parse_args(&args);
+        assert_eq!(cfg.server_addr.as_deref(), Some("192.168.1.5:25565"));
+        assert_eq!(cfg.player_name, "Valkyrie");
+
+        let only_name = ["--name", "Ghost"].map(String::from);
+        let cfg2 = net::ClientConfig::parse_args(&only_name);
+        assert_eq!(cfg2.server_addr, None);
+        assert_eq!(cfg2.player_name, "Ghost");
+    }
 }
 
 /// World-space stroke widths, markers, and crosshair geometry.
@@ -106,6 +148,16 @@ pub mod render {
     pub const IMPACT_COLOR_R: f32 = 1.0;
     pub const IMPACT_COLOR_G: f32 = 0.6;
     pub const IMPACT_COLOR_B: f32 = 0.2;
+
+    pub const NAME_TAG_OFFSET_Y: f32 = 40.0;
+    pub const NAME_TAG_FONT_SIZE: f32 = 16.0;
+    pub const NAME_TAG_PAD_X: f32 = 6.0;
+    pub const NAME_TAG_HEIGHT: f32 = 18.0;
+    pub const NAME_TAG_BORDER_WIDTH: f32 = 1.5;
+
+    pub const OVERLAP_DASH_LEN: f32 = 18.0;
+    pub const OVERLAP_DASH_GAP: f32 = 14.0;
+    pub const OVERLAP_LINE_WIDTH: f32 = 2.0;
 }
 
 /// Screen-space HUD box and typography layout.
@@ -135,12 +187,91 @@ pub mod palette {
 
     pub const TREAD_BASE: Color = Color::from_rgba(30, 38, 30, 255);
     pub const TREAD_CLEAT: Color = Color::from_rgba(58, 70, 58, 255);
-    pub const HULL_FILL: Color = Color::from_rgba(70, 120, 60, 255);
-    pub const HULL_FRONT_STRIPE: Color = Color::from_rgba(115, 175, 95, 255);
-    pub const BARREL: Color = Color::from_rgba(40, 70, 35, 255);
-    pub const TURRET: Color = Color::from_rgba(95, 150, 80, 255);
 
     pub const BULLET: Color = Color::from_rgba(255, 220, 120, 255);
     pub const CROSSHAIR: Color = Color::from_rgba(255, 255, 255, 180);
     pub const HUD_BG: Color = Color::from_rgba(0, 0, 0, 140);
+
+    pub const NAME_TAG_BG: Color = Color::from_rgba(12, 16, 22, 195);
+    pub const NAME_TAG_TEXT: Color = Color::from_rgba(240, 244, 248, 255);
+    pub const NAME_TAG_SELF_BORDER: Color = Color::from_rgba(255, 224, 110, 230);
+
+    pub const OVERLAP_ZONE_FILL: Color = Color::from_rgba(90, 175, 255, 22);
+    pub const OVERLAP_EDGE_LINE: Color = Color::from_rgba(110, 190, 255, 95);
+    pub const SECTOR_CENTER_LINE: Color = Color::from_rgba(255, 255, 255, 60);
+
+    /// Distinct color set for a single tank's hull, accent stripe, barrel, and turret.
+    #[derive(Clone, Copy, Debug)]
+    pub struct TankPalette {
+        pub hull: Color,
+        pub stripe: Color,
+        pub barrel: Color,
+        pub turret: Color,
+    }
+
+    /// Eight high-contrast palettes indexed by `tank.color_index`.
+    pub const TANK_PALETTES: [TankPalette; 8] = [
+        // 0: Emerald
+        TankPalette {
+            hull: Color::from_rgba(68, 138, 78, 255),
+            stripe: Color::from_rgba(130, 210, 132, 255),
+            barrel: Color::from_rgba(40, 82, 46, 255),
+            turret: Color::from_rgba(98, 172, 104, 255),
+        },
+        // 1: Cobalt
+        TankPalette {
+            hull: Color::from_rgba(58, 108, 185, 255),
+            stripe: Color::from_rgba(132, 185, 245, 255),
+            barrel: Color::from_rgba(34, 62, 112, 255),
+            turret: Color::from_rgba(88, 142, 215, 255),
+        },
+        // 2: Crimson
+        TankPalette {
+            hull: Color::from_rgba(176, 62, 62, 255),
+            stripe: Color::from_rgba(240, 135, 128, 255),
+            barrel: Color::from_rgba(104, 34, 34, 255),
+            turret: Color::from_rgba(208, 88, 82, 255),
+        },
+        // 3: Amber
+        TankPalette {
+            hull: Color::from_rgba(196, 136, 40, 255),
+            stripe: Color::from_rgba(248, 206, 112, 255),
+            barrel: Color::from_rgba(116, 78, 20, 255),
+            turret: Color::from_rgba(224, 166, 64, 255),
+        },
+        // 4: Amethyst
+        TankPalette {
+            hull: Color::from_rgba(128, 76, 178, 255),
+            stripe: Color::from_rgba(194, 150, 236, 255),
+            barrel: Color::from_rgba(74, 42, 108, 255),
+            turret: Color::from_rgba(158, 106, 208, 255),
+        },
+        // 5: Teal
+        TankPalette {
+            hull: Color::from_rgba(44, 148, 148, 255),
+            stripe: Color::from_rgba(118, 222, 218, 255),
+            barrel: Color::from_rgba(26, 88, 88, 255),
+            turret: Color::from_rgba(72, 180, 178, 255),
+        },
+        // 6: Coral
+        TankPalette {
+            hull: Color::from_rgba(204, 98, 136, 255),
+            stripe: Color::from_rgba(248, 168, 198, 255),
+            barrel: Color::from_rgba(124, 52, 80, 255),
+            turret: Color::from_rgba(228, 128, 164, 255),
+        },
+        // 7: Slate Gold
+        TankPalette {
+            hull: Color::from_rgba(124, 136, 150, 255),
+            stripe: Color::from_rgba(228, 210, 120, 255),
+            barrel: Color::from_rgba(74, 82, 92, 255),
+            turret: Color::from_rgba(160, 172, 184, 255),
+        },
+    ];
+
+    /// Returns the color palette for a tank's `color_index` (wrapping cleanly).
+    #[must_use]
+    pub const fn tank_palette(color_index: u8) -> TankPalette {
+        TANK_PALETTES[(color_index as usize) % TANK_PALETTES.len()]
+    }
 }

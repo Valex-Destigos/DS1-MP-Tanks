@@ -15,6 +15,8 @@ use std::f32::consts::TAU;
 #[derive(Clone, Debug)]
 pub struct Tank {
     pub id: u32,
+    pub name: String,
+    pub color_index: u8,
     pub pos: Vec2,
     pub hull_angle: f32,
     pub aim_angle: f32,
@@ -30,6 +32,8 @@ impl Tank {
     pub fn new(id: u32, spawn: Vec2) -> Self {
         Self {
             id,
+            name: format!("Tank-{id}"),
+            color_index: (id.saturating_sub(1) as u8) % tank::COLOR_PALETTE_COUNT,
             pos: spawn,
             hull_angle: 0.0,
             aim_angle: 0.0,
@@ -77,6 +81,8 @@ impl Tank {
     pub fn to_snapshot(&self) -> TankSnapshot {
         TankSnapshot {
             id: self.id,
+            name: self.name.clone(),
+            color_index: self.color_index,
             position: self.pos,
             rotation: self.hull_angle,
             aim_angle: self.aim_angle,
