@@ -1,5 +1,6 @@
 //! Authoritative UDP shard server event loop, TCP ShardMesh coordination, and handoffs.
 
+use crate::admin::{self, AdminCommand};
 use crate::config::net;
 use crate::discovery::ClusterDirectory;
 use crate::mesh::{MeshEvent, ShardMeshHandle};
@@ -249,6 +250,8 @@ impl ShardServer {
             time::interval(Duration::from_millis(seq_cfg::ACK_RETRANSMIT_INTERVAL_MS));
         retransmit_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+        let mut admin_rx = admin::spawn_stdin_reader();
+
         loop {
             tokio::select! {
                 recv = self.socket.recv_from(&mut self.buf) => {
@@ -260,6 +263,12 @@ impl ShardServer {
                 }
                 Some(event) = self.mesh_rx.recv() => {
                     self.handle_mesh_event(event).await;
+                }
+                Some(line) = admin_rx.recv() => {
+                    let reply = self.handle_admin_line(&line).await;
+                    if !reply.is_empty() {
+                        println!("{reply}");
+                    }
                 }
                 _ = connect_interval.tick() => {
                     self.connect_discovered_peers().await;
@@ -1633,8 +1642,139 @@ impl ShardServer {
         }
     }
 
+    /// Parses and executes a single Matchmaster admin console line, returning human-readable output.
+    pub async fn handle_admin_line(&mut self, line: &str) -> String {
+        let cmd = match admin::parse_admin_command(line) {
+            Ok(Some(cmd)) => cmd,
+            Ok(None) => return String::new(),
+            Err(err) => return format!("Error: {err}"),
+        };
+
+        match cmd {
+            AdminCommand::Help => admin::help_text().to_owned(),
+            AdminCommand::Status => self.format_cluster_status().await,
+            AdminCommand::Split {
+                region_id,
+                axis,
+                coord,
+                target_node,
+            } => match self
+                .request_split_region(region_id, axis, coord, target_node)
+                .await
+            {
+                Ok(plan) => format!(
+                    "Initiated live split of Region #{}: kept #{} ({:.0}..{:.0}, {:.0}..{:.0}) on node #{}, \
+                     new #{} ({:.0}..{:.0}, {:.0}..{:.0}) -> node #{} (epoch {})",
+                    region_id,
+                    plan.kept_region.id,
+                    plan.kept_region.bounds.min_x(),
+                    plan.kept_region.bounds.max_x(),
+                    plan.kept_region.bounds.min_y(),
+                    plan.kept_region.bounds.max_y(),
+                    plan.source_node,
+                    plan.new_region.id,
+                    plan.new_region.bounds.min_x(),
+                    plan.new_region.bounds.max_x(),
+                    plan.new_region.bounds.min_y(),
+                    plan.new_region.bounds.max_y(),
+                    plan.target_node,
+                    plan.next_epoch,
+                ),
+                Err(err) => format!("Error: {err}"),
+            },
+            AdminCommand::Merge {
+                survivor_id,
+                absorbed_id,
+            } => match self.request_merge_regions(survivor_id, absorbed_id).await {
+                Ok(plan) => format!(
+                    "Initiated live merge: Region #{} (node #{}) -> Region #{} (node #{}, bounds {:.0}..{:.0}, {:.0}..{:.0}, epoch {})",
+                    plan.absorbed_region,
+                    plan.absorbed_node,
+                    plan.survivor_region.id,
+                    plan.survivor_node,
+                    plan.survivor_region.bounds.min_x(),
+                    plan.survivor_region.bounds.max_x(),
+                    plan.survivor_region.bounds.min_y(),
+                    plan.survivor_region.bounds.max_y(),
+                    plan.next_epoch,
+                ),
+                Err(err) => format!("Error: {err}"),
+            },
+            AdminCommand::Move {
+                region_id,
+                target_node,
+            } => match self.request_move_region(region_id, target_node).await {
+                Ok(plan) => format!(
+                    "Initiated live move: Region #{} from node #{} -> node #{} (epoch {})",
+                    plan.region.id, plan.source_node, plan.target_node, plan.next_epoch
+                ),
+                Err(err) => format!("Error: {err}"),
+            },
+        }
+    }
+
+    async fn format_cluster_status(&self) -> String {
+        let info = self.self_info.read().await.clone();
+        let leader = self
+            .membership
+            .leader_id
+            .map_or_else(|| "none".to_owned(), |id| format!("Node #{id}"));
+        let mut lines = vec![format!(
+            "Cluster Status | Self: Node #{} ({:?}) | Matchmaster: {leader} | Epoch: {}",
+            info.node_id, info.role, self.membership.topology_epoch
+        )];
+
+        let assignments = self.membership.assignment_infos();
+        if assignments.is_empty() {
+            lines.push("  Active regions: none".to_owned());
+        } else {
+            lines.push("  Active regions:".to_owned());
+            for a in assignments {
+                let backup = a
+                    .backup
+                    .map_or_else(|| "none".to_owned(), |id| format!("Node #{id}"));
+                let tank_summary = if self.owned_regions.contains(&a.region.id) {
+                    let count = self
+                        .world
+                        .tanks()
+                        .filter(|t| {
+                            self.tank_regions.get(&t.id).copied().unwrap_or(a.region.id)
+                                == a.region.id
+                        })
+                        .count();
+                    format!("{count}")
+                } else if let Some(cp) = self.checkpoints.get(a.region.id) {
+                    format!("{} (checkpoint)", cp.tanks.len())
+                } else {
+                    "remote".to_owned()
+                };
+                lines.push(format!(
+                    "    Region #{}: x=[{:.0}..{:.0}] y=[{:.0}..{:.0}] | primary=Node #{} | backup={backup} | tanks={tank_summary}",
+                    a.region.id,
+                    a.region.bounds.min_x(),
+                    a.region.bounds.max_x(),
+                    a.region.bounds.min_y(),
+                    a.region.bounds.max_y(),
+                    a.primary,
+                ));
+            }
+        }
+
+        let standbys = self.membership.standby_nodes();
+        if standbys.is_empty() {
+            lines.push("  Standby nodes (0 regions): none".to_owned());
+        } else {
+            let formatted: Vec<String> = standbys.iter().map(|id| format!("Node #{id}")).collect();
+            lines.push(format!(
+                "  Standby nodes (0 regions): {}",
+                formatted.join(", ")
+            ));
+        }
+
+        lines.join("\n")
+    }
+
     /// Matchmaster API: validates and initiates a live 2D split of `region_id` along `axis`.
-    #[allow(dead_code)]
     pub async fn request_split_region(
         &mut self,
         region_id: RegionId,
@@ -1673,7 +1813,6 @@ impl ShardServer {
     }
 
     /// Matchmaster API: validates and initiates a live merge of two edge-adjacent regions.
-    #[allow(dead_code)]
     pub async fn request_merge_regions(
         &mut self,
         survivor_id: RegionId,
@@ -1707,7 +1846,6 @@ impl ShardServer {
     }
 
     /// Matchmaster API: validates and initiates a live wholesale move of `region_id` to `target_node`.
-    #[allow(dead_code)]
     pub async fn request_move_region(
         &mut self,
         region_id: RegionId,
@@ -3309,5 +3447,90 @@ mod tests {
         assert!(standby.world.tank(t_bot).is_some());
         assert!(worker_b.owned_regions.is_empty());
         assert_eq!(master.membership.standby_nodes(), vec![info_b.node_id]);
+    }
+
+    #[tokio::test]
+    async fn admin_console_reports_status_rejects_workers_and_triggers_migrations() {
+        let (mut master, info_m) =
+            spawn_test_node_with_role(10, DEFAULT_REGION_A, NodeRole::Matchmaster).await;
+        let (mut worker, info_w) =
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Worker).await;
+        let (mut standby, info_s) = spawn_test_node_with_role(3, 0, NodeRole::Worker).await;
+
+        worker.mesh.ensure_connected(info_m.clone()).await;
+        standby.mesh.ensure_connected(info_m.clone()).await;
+        standby.mesh.ensure_connected(info_w.clone()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.mesh.connected_peers().await.len() < 2
+            || worker.mesh.connected_peers().await.len() < 2
+            || standby.mesh.connected_peers().await.len() < 2
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while master.membership.standby_nodes() != vec![info_s.node_id]
+            || worker.membership.leader_id != Some(info_m.node_id)
+            || standby.membership.leader_id != Some(info_m.node_id)
+        {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut worker).await;
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Non-Matchmaster rejects migration commands and reports current leader ID.
+        let worker_reply = worker.handle_admin_line("split 1 y").await;
+        assert!(worker_reply.contains("not the current Matchmaster"));
+        assert!(worker_reply.contains(&format!("Node #{}", info_m.node_id)));
+
+        // Status prints active regions + standby nodes.
+        let status = master.handle_admin_line("status").await;
+        assert!(status.contains("Region #1"));
+        assert!(status.contains("Region #2"));
+        assert!(status.contains(&format!("Node #{}", info_s.node_id)));
+
+        // Split via CLI command succeeds and commits topology epoch 1.
+        let split_reply = master.handle_admin_line("split 2 y").await;
+        assert!(split_reply.contains("Initiated live split"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.membership.topology_epoch < 1 {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut worker).await;
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(master.membership.region(3).is_some());
+
+        // Merge via CLI command returns node #3 to Standby.
+        let merge_reply = master.handle_admin_line("merge 2 3").await;
+        assert!(merge_reply.contains("Initiated live merge"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.membership.topology_epoch < 2 {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut worker).await;
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(master.membership.standby_nodes(), vec![info_s.node_id]);
+
+        // Move via CLI command migrates Region #2 to standby node #3.
+        let move_reply = master
+            .handle_admin_line(&format!("move 2 {}", info_s.node_id))
+            .await;
+        assert!(move_reply.contains("Initiated live move"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.membership.topology_epoch < 3 {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut worker).await;
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(master.membership.primary_for(2), Some(info_s.node_id));
     }
 }
