@@ -315,6 +315,9 @@ dependencies = [
 [[package]]
 name = "matchmaster"
 version = "0.1.0"
+dependencies = [
+ "protocol",
+]
 
 [[package]]
 name = "miniquad"

@@ -47,24 +47,35 @@ pub struct DiscoveryService {
 
 impl DiscoveryService {
     /// Joins `multicast_addr` and returns the service alongside shared directory and role handles.
+    #[allow(dead_code)]
     pub fn bind(
         multicast_addr: SocketAddrV4,
         self_info: ClusterNodeInfo,
     ) -> io::Result<(Self, ClusterDirectory, Arc<RwLock<ClusterNodeInfo>>)> {
+        let self_state = Arc::new(RwLock::new(self_info));
+        let (service, directory) = Self::bind_shared(multicast_addr, Arc::clone(&self_state))?;
+        Ok((service, directory, self_state))
+    }
+
+    /// Joins `multicast_addr` using an existing shared `self_state` handle so role updates
+    /// from leader elections immediately propagate to multicast announcements.
+    pub fn bind_shared(
+        multicast_addr: SocketAddrV4,
+        self_state: Arc<RwLock<ClusterNodeInfo>>,
+    ) -> io::Result<(Self, ClusterDirectory)> {
         let socket = bind_multicast_socket(multicast_addr)?;
         let directory = Arc::new(RwLock::new(BTreeMap::new()));
-        let self_state = Arc::new(RwLock::new(self_info));
 
         let service = Self {
             socket,
             multicast_addr,
-            self_info: Arc::clone(&self_state),
+            self_info: self_state,
             directory: Arc::clone(&directory),
             announce_interval: Duration::from_millis(discovery::ANNOUNCE_INTERVAL_MS),
             buf: [0u8; net::RECV_BUF_SIZE],
         };
 
-        Ok((service, directory, self_state))
+        Ok((service, directory))
     }
 
     /// Updates the advertised role of a local node handle (used after leader election).

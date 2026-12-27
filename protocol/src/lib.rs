@@ -165,6 +165,25 @@ pub struct BulletTransfer {
     pub ttl: f32,
 }
 
+/// Compact authoritative sector state mirrored to a backup neighbor for crash recovery.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct SectorCheckpoint {
+    pub sector: SectorId,
+    pub tick: u64,
+    pub tanks: Vec<TankTransferState>,
+    pub bullets: Vec<BulletTransfer>,
+    pub client_routes: Vec<(u32, SocketAddr)>,
+    pub last_committed_event_seq: u64,
+}
+
+/// Wire representation of a sector's primary and optional backup node assignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SectorAssignmentInfo {
+    pub sector: SectorId,
+    pub primary: NodeId,
+    pub backup: Option<NodeId>,
+}
+
 /// Control and replication messages exchanged over length-prefixed TCP ShardMesh streams.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub enum ShardMeshMessage {
@@ -184,6 +203,23 @@ pub enum ShardMeshMessage {
         target_udp_addr: SocketAddr,
     },
     BulletTransfer(BulletTransfer),
+    HeartbeatPing {
+        from: NodeId,
+        seq: u64,
+    },
+    HeartbeatPong {
+        from: NodeId,
+        seq: u64,
+    },
+    StateCheckpoint(SectorCheckpoint),
+    TopologyUpdate {
+        leader_id: NodeId,
+        assignments: Vec<SectorAssignmentInfo>,
+    },
+    TakeoverSector {
+        sector: SectorId,
+        crashed_node: NodeId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -429,6 +465,28 @@ mod tests {
                 vel: Vec2::new(750.0, 0.0),
                 ttl: 1.5,
             }),
+            ShardMeshMessage::HeartbeatPing { from: 1, seq: 42 },
+            ShardMeshMessage::HeartbeatPong { from: 2, seq: 42 },
+            ShardMeshMessage::StateCheckpoint(SectorCheckpoint {
+                sector: SectorId::SectorA,
+                tick: 120,
+                tanks: Vec::new(),
+                bullets: Vec::new(),
+                client_routes: vec![(99, "127.0.0.1:41000".parse().unwrap())],
+                last_committed_event_seq: 5,
+            }),
+            ShardMeshMessage::TopologyUpdate {
+                leader_id: 3,
+                assignments: vec![SectorAssignmentInfo {
+                    sector: SectorId::SectorA,
+                    primary: 1,
+                    backup: Some(2),
+                }],
+            },
+            ShardMeshMessage::TakeoverSector {
+                sector: SectorId::SectorA,
+                crashed_node: 1,
+            },
         ];
 
         for msg in messages {

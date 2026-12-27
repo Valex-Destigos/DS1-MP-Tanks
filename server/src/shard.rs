@@ -4,8 +4,11 @@ use crate::config::net;
 use crate::discovery::ClusterDirectory;
 use crate::mesh::{MeshEvent, ShardMeshHandle};
 use crate::session::ClientRegistry;
+use matchmaster::config::{checkpoint as cp_cfg, health as health_cfg};
+use matchmaster::{CheckpointStore, ClusterMembership, HeartbeatTracker};
 use protocol::{
-    ClusterNodeInfo, InputFrame, NodeId, Packet, SectorId, ShardMeshMessage, TankTransferState,
+    ClusterNodeInfo, InputFrame, NodeId, NodeRole, Packet, SectorCheckpoint, SectorId,
+    ShardMeshMessage, TankTransferState,
 };
 use simulation::{World, sector};
 use std::collections::{HashMap, HashSet};
@@ -45,6 +48,16 @@ pub struct ShardServer {
     recent_redirects: HashMap<SocketAddr, RedirectRecord>,
     /// Tracks whether we sent a non-empty ghost sync last tick so empty clears are sent once.
     had_ghosts_in_overlap: HashSet<SectorId>,
+    /// Cluster membership table, primary/backup assignments, and known leader.
+    membership: ClusterMembership,
+    /// Bidirectional TCP heartbeat failure detector (500 ms ping / 1500 ms crash threshold).
+    health: HeartbeatTracker,
+    /// Latest state checkpoints mirrored from neighbor sectors for failover recovery.
+    checkpoints: CheckpointStore,
+    /// Tracks whether the worker currently suspects its Matchmaster has crashed.
+    leader_suspected: Option<NodeId>,
+    /// Latest committed event sequence number included in checkpoints.
+    last_committed_event_seq: u64,
 }
 
 impl ShardServer {
@@ -67,6 +80,13 @@ impl ShardServer {
         let mut owned_sectors = HashSet::new();
         owned_sectors.insert(info.sector);
 
+        let mut membership = ClusterMembership::new();
+        membership.upsert_member(info.clone());
+        let health = HeartbeatTracker::new();
+        if info.role == NodeRole::Matchmaster {
+            membership.leader_id = Some(info.node_id);
+        }
+
         Ok(Self {
             socket,
             world: World::for_node(info.node_id),
@@ -82,6 +102,11 @@ impl ShardServer {
             pending_clients: HashMap::new(),
             recent_redirects: HashMap::new(),
             had_ghosts_in_overlap: HashSet::new(),
+            membership,
+            health,
+            checkpoints: CheckpointStore::new(),
+            leader_suspected: None,
+            last_committed_event_seq: 0,
         })
     }
 
@@ -99,6 +124,14 @@ impl ShardServer {
         let mut connect_interval = time::interval(Duration::from_millis(500));
         connect_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+        let mut heartbeat_interval =
+            time::interval(Duration::from_millis(health_cfg::HEARTBEAT_INTERVAL_MS));
+        heartbeat_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        let mut checkpoint_interval =
+            time::interval(Duration::from_millis(cp_cfg::CHECKPOINT_INTERVAL_MS));
+        checkpoint_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
         loop {
             tokio::select! {
                 recv = self.socket.recv_from(&mut self.buf) => {
@@ -113,6 +146,12 @@ impl ShardServer {
                 }
                 _ = connect_interval.tick() => {
                     self.connect_discovered_peers().await;
+                }
+                _ = heartbeat_interval.tick() => {
+                    self.on_heartbeat_tick(Instant::now()).await;
+                }
+                _ = checkpoint_interval.tick() => {
+                    self.replicate_checkpoints().await;
                 }
                 _ = tick_interval.tick() => {
                     self.step_and_broadcast().await;
@@ -229,6 +268,7 @@ impl ShardServer {
     }
 
     async fn handle_mesh_event(&mut self, event: MeshEvent) {
+        let now = Instant::now();
         match event {
             MeshEvent::PeerConnected(info) => {
                 println!(
@@ -237,12 +277,172 @@ impl ShardServer {
                     info.sector.as_str(),
                     info.udp_addr
                 );
+                let peer_id = info.node_id;
+                let peer_role = info.role;
+                self.membership.upsert_member(info);
+                self.health.register_peer(peer_id, now);
+                self.health.record_response(peer_id, now);
+
+                let my_role = self.self_info.read().await.role;
+                if my_role == NodeRole::Matchmaster {
+                    self.broadcast_topology().await;
+                } else if peer_role == NodeRole::Matchmaster {
+                    self.membership.leader_id = Some(peer_id);
+                    self.health.set_leader(Some(peer_id), now);
+                    self.leader_suspected = None;
+                }
             }
             MeshEvent::PeerDisconnected(node_id) => {
                 println!("ShardMesh disconnected from node #{node_id}");
             }
             MeshEvent::Message { from, msg } => self.handle_mesh_message(from, msg).await,
         }
+    }
+
+    async fn on_heartbeat_tick(&mut self, now: Instant) {
+        let my_info = self.self_info.read().await.clone();
+        let seq = self.health.next_ping_seq();
+        let ping = ShardMeshMessage::HeartbeatPing {
+            from: my_info.node_id,
+            seq,
+        };
+
+        if my_info.role == NodeRole::Matchmaster {
+            for peer_id in self.membership.alive_member_ids() {
+                if peer_id != my_info.node_id {
+                    let _ = self.mesh.send_to_node(peer_id, ping.clone()).await;
+                }
+            }
+            let crashed = self.health.check_crashed_peers(now);
+            for crashed_id in crashed {
+                if crashed_id != my_info.node_id {
+                    self.handle_worker_crash(crashed_id).await;
+                }
+            }
+        } else if let Some(leader_id) = self.membership.leader_id
+            && leader_id != my_info.node_id
+        {
+            let _ = self.mesh.send_to_node(leader_id, ping).await;
+            if let Some(suspected_id) = self.health.check_leader_crashed(now) {
+                eprintln!(
+                    "Worker #{} suspects Matchmaster #{suspected_id} crashed (missed heartbeats >= {} ms)",
+                    my_info.node_id,
+                    health_cfg::FAILURE_TIMEOUT_MS
+                );
+                self.leader_suspected = Some(suspected_id);
+            }
+        }
+    }
+
+    async fn handle_worker_crash(&mut self, crashed_id: NodeId) {
+        eprintln!(
+            "Matchmaster detected crash of worker #{crashed_id} (timeout {} ms)",
+            health_cfg::FAILURE_TIMEOUT_MS
+        );
+        let my_id = self.self_info.read().await.node_id;
+        let reassigned = self.membership.reassign_failed_node(crashed_id);
+        for assignment in &reassigned {
+            println!(
+                "Reassigning orphaned sector {} to backup node #{}",
+                assignment.sector.as_str(),
+                assignment.primary
+            );
+            if assignment.primary == my_id {
+                self.handle_sector_takeover(assignment.sector, crashed_id)
+                    .await;
+            } else {
+                let msg = ShardMeshMessage::TakeoverSector {
+                    sector: assignment.sector,
+                    crashed_node: crashed_id,
+                };
+                let _ = self.mesh.send_to_node(assignment.primary, msg).await;
+            }
+        }
+        self.broadcast_topology().await;
+    }
+
+    async fn broadcast_topology(&self) {
+        let leader_id = self.self_info.read().await.node_id;
+        let msg = ShardMeshMessage::TopologyUpdate {
+            leader_id,
+            assignments: self.membership.assignment_infos(),
+        };
+        self.mesh.broadcast(&msg).await;
+    }
+
+    async fn replicate_checkpoints(&self) {
+        let my_id = self.self_info.read().await.node_id;
+        for &sector in &self.owned_sectors {
+            let Some(backup_id) = self.membership.backup_for(sector) else {
+                continue;
+            };
+            if backup_id == my_id {
+                continue;
+            }
+            let checkpoint = self.build_sector_checkpoint(sector);
+            let _ = self
+                .mesh
+                .send_to_node(backup_id, ShardMeshMessage::StateCheckpoint(checkpoint))
+                .await;
+        }
+    }
+
+    fn build_sector_checkpoint(&self, sector: SectorId) -> SectorCheckpoint {
+        let tanks: Vec<TankTransferState> = self
+            .world
+            .tanks()
+            .filter(|t| self.tank_sectors.get(&t.id).copied().unwrap_or(sector) == sector)
+            .filter_map(|t| self.world.export_tank_state(t.id))
+            .collect();
+
+        let client_routes: Vec<(u32, SocketAddr)> = tanks
+            .iter()
+            .filter_map(|t| self.clients.addr_for_tank(t.id).map(|addr| (t.id, addr)))
+            .collect();
+
+        SectorCheckpoint {
+            sector,
+            tick: self.world.tick,
+            tanks,
+            bullets: self.world.export_bullets(),
+            client_routes,
+            last_committed_event_seq: self.last_committed_event_seq,
+        }
+    }
+
+    async fn handle_sector_takeover(&mut self, sector: SectorId, crashed_node: NodeId) {
+        let my_udp = self.self_info.read().await.udp_addr;
+        println!(
+            "Taking over orphaned sector {} from crashed node #{crashed_node}",
+            sector.as_str()
+        );
+        self.owned_sectors.insert(sector);
+
+        let Some(cp) = self.checkpoints.take(sector) else {
+            return;
+        };
+        for tank in &cp.tanks {
+            self.world.import_tank(tank);
+            self.tank_sectors.insert(tank.id, sector);
+        }
+        for bullet in cp.bullets {
+            self.world.spawn_transferred_bullet(bullet);
+        }
+        for (tank_id, addr) in cp.client_routes {
+            self.pending_clients.insert(tank_id, addr);
+            let redirect = Packet::RedirectShard {
+                tank_id,
+                new_udp_addr: my_udp,
+                sector,
+            };
+            self.send_packet(&redirect, addr).await;
+        }
+        println!(
+            "Recovered sector {} from checkpoint tick {} ({} tank(s))",
+            sector.as_str(),
+            cp.tick,
+            cp.tanks.len()
+        );
     }
 
     async fn handle_mesh_message(&mut self, from: NodeId, msg: ShardMeshMessage) {
@@ -291,6 +491,36 @@ impl ShardServer {
             }
             ShardMeshMessage::BulletTransfer(transfer) => {
                 self.world.spawn_transferred_bullet(transfer);
+            }
+            ShardMeshMessage::HeartbeatPing { from: sender, seq } => {
+                let now = Instant::now();
+                self.health.record_response(sender, now);
+                let my_id = self.self_info.read().await.node_id;
+                let pong = ShardMeshMessage::HeartbeatPong { from: my_id, seq };
+                let _ = self.mesh.send_to_node(from, pong).await;
+            }
+            ShardMeshMessage::HeartbeatPong { from: sender, .. } => {
+                self.health.record_response(sender, Instant::now());
+            }
+            ShardMeshMessage::StateCheckpoint(checkpoint) => {
+                self.checkpoints.store(checkpoint);
+            }
+            ShardMeshMessage::TopologyUpdate {
+                leader_id,
+                assignments,
+            } => {
+                self.membership
+                    .apply_topology_update(leader_id, &assignments);
+                if self.health.leader_id() != Some(leader_id) {
+                    self.health.set_leader(Some(leader_id), Instant::now());
+                }
+                self.leader_suspected = None;
+            }
+            ShardMeshMessage::TakeoverSector {
+                sector,
+                crashed_node,
+            } => {
+                self.handle_sector_takeover(sector, crashed_node).await;
             }
         }
     }
@@ -622,5 +852,160 @@ mod tests {
         })
         .await;
         assert_eq!(srv_a.tank_sectors.get(&tank_id), Some(&SectorId::SectorA));
+    }
+
+    async fn spawn_test_node_with_role(
+        node_id: NodeId,
+        sector: SectorId,
+        role: NodeRole,
+    ) -> (ShardServer, ClusterNodeInfo) {
+        let info = ClusterNodeInfo {
+            node_id,
+            role,
+            sector,
+            udp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            tcp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        };
+        let self_state = Arc::new(RwLock::new(info));
+        let directory = Arc::new(RwLock::new(std::collections::BTreeMap::new()));
+        let (mesh, tcp_addr, mesh_rx) = ShardMeshHandle::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            Arc::clone(&self_state),
+        )
+        .await
+        .unwrap();
+
+        let server = ShardServer::bind(
+            "127.0.0.1:0",
+            Arc::clone(&self_state),
+            directory,
+            mesh,
+            mesh_rx,
+        )
+        .await
+        .unwrap();
+        let udp_addr = server.local_addr().unwrap();
+        {
+            let mut guard = self_state.write().await;
+            guard.udp_addr = udp_addr;
+            guard.tcp_addr = tcp_addr;
+        }
+        let advertised = self_state.read().await.clone();
+        (server, advertised)
+    }
+
+    #[tokio::test]
+    async fn heartbeat_crash_detection_reassigns_sector_and_recovers_checkpoint() {
+        let (mut master, info_m) =
+            spawn_test_node_with_role(3, SectorId::SectorB, NodeRole::Matchmaster).await;
+        let (mut worker_a, info_a) =
+            spawn_test_node_with_role(1, SectorId::SectorA, NodeRole::Worker).await;
+        let (mut worker_b, info_b) =
+            spawn_test_node_with_role(2, SectorId::SectorB, NodeRole::Worker).await;
+
+        worker_a.mesh.ensure_connected(info_m.clone()).await;
+        worker_a.mesh.ensure_connected(info_b.clone()).await;
+        worker_b.mesh.ensure_connected(info_m.clone()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.mesh.connected_peers().await.len() < 2
+            || worker_a.mesh.connected_peers().await.len() < 2
+            || worker_b.mesh.connected_peers().await.len() < 2
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "mesh failed to connect"
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        }
+
+        while let Ok(ev) = master.mesh_rx.try_recv() {
+            master.handle_mesh_event(ev).await;
+        }
+        while let Ok(ev) = worker_a.mesh_rx.try_recv() {
+            worker_a.handle_mesh_event(ev).await;
+        }
+        while let Ok(ev) = worker_b.mesh_rx.try_recv() {
+            worker_b.handle_mesh_event(ev).await;
+        }
+
+        // Wait until worker_a learns the Matchmaster's topology update.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while worker_a.membership.backup_for(SectorId::SectorA).is_none() {
+            let ev = time::timeout_at(deadline, worker_a.mesh_rx.recv())
+                .await
+                .expect("worker_a timed out waiting for topology")
+                .unwrap();
+            worker_a.handle_mesh_event(ev).await;
+        }
+
+        let backup_a = master.membership.backup_for(SectorId::SectorA).unwrap();
+        assert_ne!(backup_a, info_a.node_id);
+
+        // Spawn a tank on worker_a and replicate a checkpoint to its backup.
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+        let tank_id = worker_a.world.spawn_tank_at(77, Vec2::new(300.0, 500.0)).id;
+        worker_a.tank_sectors.insert(tank_id, SectorId::SectorA);
+        worker_a
+            .clients
+            .insert_transferred(client_addr, tank_id, Instant::now());
+        worker_a.replicate_checkpoints().await;
+
+        let backup_server = if backup_a == info_b.node_id {
+            &mut worker_b
+        } else {
+            &mut master
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while backup_server.checkpoints.get(SectorId::SectorA).is_none() {
+            let ev = time::timeout_at(deadline, backup_server.mesh_rx.recv())
+                .await
+                .expect("timed out waiting for checkpoint")
+                .unwrap();
+            backup_server.handle_mesh_event(ev).await;
+        }
+
+        // Simulate worker_a silence beyond FAILURE_TIMEOUT_MS (1500 ms) while worker_b stays alive.
+        let future = Instant::now() + Duration::from_millis(health_cfg::FAILURE_TIMEOUT_MS + 50);
+        master.health.record_response(info_b.node_id, future);
+        master.on_heartbeat_tick(future).await;
+        assert!(!master.membership.is_alive(info_a.node_id));
+        assert_eq!(
+            master.membership.primary_for(SectorId::SectorA),
+            Some(backup_a)
+        );
+
+        let expected_udp = if backup_a == info_b.node_id {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            while !worker_b.owned_sectors.contains(&SectorId::SectorA) {
+                let ev = time::timeout_at(deadline, worker_b.mesh_rx.recv())
+                    .await
+                    .expect("timed out waiting for takeover")
+                    .unwrap();
+                worker_b.handle_mesh_event(ev).await;
+            }
+            assert!(worker_b.world.tank(tank_id).is_some());
+            info_b.udp_addr
+        } else {
+            assert!(master.owned_sectors.contains(&SectorId::SectorA));
+            assert!(master.world.tank(tank_id).is_some());
+            info_m.udp_addr
+        };
+
+        let mut buf = [0u8; 512];
+        let (len, _) = time::timeout(Duration::from_secs(1), client_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let pkt = protocol::deserialize_packet(&buf[..len]).unwrap();
+        assert_eq!(
+            pkt,
+            Packet::RedirectShard {
+                tank_id,
+                new_udp_addr: expected_udp,
+                sector: SectorId::SectorA,
+            }
+        );
     }
 }
