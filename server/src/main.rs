@@ -49,11 +49,9 @@ async fn main() -> io::Result<()> {
     }
 
     let self_info = self_state.read().await.clone();
-    let (discovery, directory, discovery_self_state) =
-        DiscoveryService::bind(cfg.multicast_addr, self_info.clone())?;
+    let (discovery, directory) =
+        DiscoveryService::bind_shared(cfg.multicast_addr, Arc::clone(&self_state))?;
 
-    // Share the discovery role handle cleanly with ShardServer.
-    let _ = discovery_self_state;
     let mut server = ShardServer::bind(
         &bound_udp.to_string(),
         Arc::clone(&self_state),
