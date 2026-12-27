@@ -1,7 +1,7 @@
 //! Non-authoritative client mirror of the server's latest snapshot.
 
 use macroquad::prelude::Vec2;
-use protocol::{BulletSnapshot, ImpactSnapshot, ServerSnapshot, TankSnapshot};
+use protocol::{BulletSnapshot, ImpactSnapshot, PowerUpSnapshot, ServerSnapshot, TankSnapshot};
 use simulation::WorldMap;
 use simulation::config::{arena, tank};
 use simulation::physics::shortest_angle_diff;
@@ -18,6 +18,7 @@ pub struct RenderTank {
     pub aim_angle: f32,
     pub left_tread_phase: f32,
     pub right_tread_phase: f32,
+    pub hp: u8,
 }
 
 impl RenderTank {
@@ -32,6 +33,7 @@ impl RenderTank {
             aim_angle: snap.aim_angle,
             left_tread_phase: 0.0,
             right_tread_phase: 0.0,
+            hp: snap.hp,
         }
     }
 
@@ -52,6 +54,7 @@ impl RenderTank {
         self.pos = snap.position;
         self.hull_angle = snap.rotation;
         self.aim_angle = snap.aim_angle;
+        self.hp = snap.hp;
     }
 }
 
@@ -61,6 +64,8 @@ pub struct ClientState {
     pub tanks: BTreeMap<u32, RenderTank>,
     pub bullets: Vec<BulletSnapshot>,
     pub impacts: Vec<ImpactSnapshot>,
+    pub powerups: Vec<PowerUpSnapshot>,
+    pub scores: Vec<(u32, u32)>,
     pub local_tank_id: Option<u32>,
     pub server_tick: Option<u64>,
     pub current_sector: Option<protocol::SectorId>,
@@ -80,6 +85,8 @@ impl ClientState {
             tanks: BTreeMap::new(),
             bullets: Vec::new(),
             impacts: Vec::new(),
+            powerups: Vec::new(),
+            scores: Vec::new(),
             local_tank_id: None,
             server_tick: None,
             current_sector: None,
@@ -115,6 +122,8 @@ impl ClientState {
         self.tanks = next_tanks;
         self.bullets = snapshot.bullets;
         self.impacts = snapshot.impacts;
+        self.powerups = snapshot.powerups;
+        self.scores = snapshot.scores;
     }
 
     /// Resets per-shard tick state when redirected to a new shard worker.
@@ -168,11 +177,14 @@ mod tests {
                 position: Vec2::new(300.0, 400.0),
                 rotation: 1.0,
                 aim_angle: 1.5,
+                hp: 100,
             }],
             bullets: vec![BulletSnapshot {
                 position: Vec2::new(350.0, 400.0),
             }],
             impacts: Vec::new(),
+            powerups: Vec::new(),
+            scores: vec![(1, 2)],
         });
 
         assert_eq!(state.server_tick, Some(5));
@@ -192,9 +204,12 @@ mod tests {
                 position: Vec2::new(10.0, 10.0),
                 rotation: 0.0,
                 aim_angle: 0.0,
+                hp: 50,
             }],
             bullets: Vec::new(),
             impacts: Vec::new(),
+            powerups: Vec::new(),
+            scores: Vec::new(),
         });
 
         assert_eq!(state.server_tick, Some(5));

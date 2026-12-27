@@ -22,3 +22,8 @@ pub mod election {
     pub const INITIAL_ELECTION_DELAY_MS: u64 = 800;
     pub const ELECTION_POLL_INTERVAL_MS: u64 = 100;
 }
+
+/// Reliable total-order sequencer retransmission settings.
+pub mod sequencer {
+    pub const ACK_RETRANSMIT_INTERVAL_MS: u64 = 200;
+}

@@ -153,6 +153,7 @@ pub struct TankTransferState {
     pub left_tread_phase: f32,
     pub right_tread_phase: f32,
     pub fire_cooldown: f32,
+    pub hp: u8,
     pub last_input: Option<InputFrame>,
 }
 
@@ -231,6 +232,19 @@ pub enum ShardMeshMessage {
         tcp_addr: SocketAddr,
         udp_addr: SocketAddr,
     },
+    ProposeEvent {
+        event_id: EventId,
+        event: GameEvent,
+    },
+    OrderedEvent(SequencedEvent),
+    EventAck {
+        seq: u64,
+        worker_id: NodeId,
+    },
+    EventNack {
+        missing_from_seq: u64,
+        worker_id: NodeId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -241,6 +255,22 @@ pub struct InputFrame {
     pub shoot: bool,
 }
 
+/// Gameplay effect granted by a collectible arena power-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub enum PowerUpKind {
+    SpeedBoost,
+    RapidFire,
+    Repair,
+}
+
+/// Compact snapshot of an active power-up pad item on the arena floor.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct PowerUpSnapshot {
+    pub id: u32,
+    pub position: Vec2,
+    pub kind: PowerUpKind,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, Default)]
 pub struct TankSnapshot {
     pub id: u32,
@@ -249,6 +279,7 @@ pub struct TankSnapshot {
     pub position: Vec2,
     pub rotation: f32,
     pub aim_angle: f32,
+    pub hp: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -268,6 +299,46 @@ pub struct ServerSnapshot {
     pub tanks: Vec<TankSnapshot>,
     pub bullets: Vec<BulletSnapshot>,
     pub impacts: Vec<ImpactSnapshot>,
+    pub powerups: Vec<PowerUpSnapshot>,
+    pub scores: Vec<(u32, u32)>,
+}
+
+/// Globally unique identifier for a proposed game-critical event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub struct EventId {
+    pub origin_node: NodeId,
+    pub local_seq: u64,
+}
+
+/// Game-critical events requiring reliable total ordering across all shard workers.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub enum GameEvent {
+    TankEliminated {
+        victim_id: u32,
+        killer_id: u32,
+    },
+    PowerUpSpawned {
+        powerup_id: u32,
+        position: Vec2,
+        kind: PowerUpKind,
+    },
+    PowerUpCollected {
+        powerup_id: u32,
+        tank_id: u32,
+        kind: PowerUpKind,
+    },
+    MatchStateChanged {
+        active: bool,
+    },
+}
+
+/// Totally ordered event stamped by the Matchmaster sequencer with monotonic `seq`.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct SequencedEvent {
+    pub seq: u64,
+    pub event_id: EventId,
+    pub leader_id: NodeId,
+    pub event: GameEvent,
 }
 
 pub fn serialize_packet(packet: &Packet) -> Result<Vec<u8>, Error> {
@@ -317,6 +388,7 @@ mod tests {
             position: Vec2::new(345.67, 111.222),
             rotation: 0.69,
             aim_angle: 1.25,
+            hp: 100,
         };
 
         let tank2_snap = TankSnapshot {
@@ -326,6 +398,7 @@ mod tests {
             position: Vec2::new(1340.344, 12.432),
             rotation: 0.333,
             aim_angle: -0.5,
+            hp: 66,
         };
 
         let server_snap = ServerSnapshot {
@@ -338,6 +411,12 @@ mod tests {
                 position: Vec2::new(510.0, 305.0),
                 ttl: 0.15,
             }],
+            powerups: vec![PowerUpSnapshot {
+                id: 1,
+                position: Vec2::new(1000.0, 700.0),
+                kind: PowerUpKind::Repair,
+            }],
+            scores: vec![(420, 2), (69, 1)],
         };
 
         vec![
@@ -440,6 +519,7 @@ mod tests {
             left_tread_phase: 1.0,
             right_tread_phase: 2.0,
             fire_cooldown: 0.1,
+            hp: 100,
             last_input: Some(InputFrame {
                 seq: 12,
                 move_dir: Vec2::X,
@@ -504,6 +584,37 @@ mod tests {
                 leader_id: 3,
                 tcp_addr: "127.0.0.1:26565".parse().unwrap(),
                 udp_addr: "127.0.0.1:25565".parse().unwrap(),
+            },
+            ShardMeshMessage::ProposeEvent {
+                event_id: EventId {
+                    origin_node: 1,
+                    local_seq: 4,
+                },
+                event: GameEvent::TankEliminated {
+                    victim_id: 2,
+                    killer_id: 1,
+                },
+            },
+            ShardMeshMessage::OrderedEvent(SequencedEvent {
+                seq: 7,
+                event_id: EventId {
+                    origin_node: 1,
+                    local_seq: 4,
+                },
+                leader_id: 3,
+                event: GameEvent::PowerUpCollected {
+                    powerup_id: 1,
+                    tank_id: 2,
+                    kind: PowerUpKind::SpeedBoost,
+                },
+            }),
+            ShardMeshMessage::EventAck {
+                seq: 7,
+                worker_id: 2,
+            },
+            ShardMeshMessage::EventNack {
+                missing_from_seq: 5,
+                worker_id: 2,
             },
         ];
 
