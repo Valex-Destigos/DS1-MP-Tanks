@@ -1275,7 +1275,7 @@ impl ShardServer {
         let peers = self.mesh.connected_peers().await;
         for bullet in forwarded {
             let target_sector = sector::sector_for_x(bullet.pos.x);
-            if sector::is_in_overlap_zone(bullet.pos.x) {
+            if sector::is_in_ghost_zone(bullet.pos.x) {
                 self.world.add_ghost_bullet(bullet);
             }
             if let Some(peer) = peers.iter().find(|p| p.sector == target_sector) {
@@ -2011,8 +2011,15 @@ mod tests {
         }
         assert_eq!(srv_a.world.snapshot().bullets.len(), 1);
 
-        // 3. Bullet exits crossover zone into Sector B (x = HANDOFF_MAX_X + 20) -> ghost cleared on A!
+        // 3. Bullet past HANDOFF_MAX_X but inside GHOST_VISIBILITY_MARGIN stays ghosted on A.
         srv_b.world.bullets[0].pos.x = simulation::config::arena::HANDOFF_MAX_X + 20.0;
+        srv_b.process_overlap_and_handoffs(Instant::now()).await;
+        time::sleep(Duration::from_millis(30)).await;
+        drain_mesh(&mut srv_a).await;
+        assert_eq!(srv_a.world.ghost_bullets().len(), 1);
+
+        // 4. Bullet exits outer ghost-visibility margin (x > GHOST_MAX_X) -> ghost cleared on A!
+        srv_b.world.bullets[0].pos.x = simulation::config::arena::GHOST_MAX_X + 20.0;
         srv_b.process_overlap_and_handoffs(Instant::now()).await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);

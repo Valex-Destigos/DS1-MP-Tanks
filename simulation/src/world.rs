@@ -376,12 +376,12 @@ impl World {
         self.ghost_bullets.push(Bullet::from_transfer(transfer));
     }
 
-    /// Collects transfer states for all authoritative bullets currently inside overlap zone `Z`.
+    /// Collects transfer states for all authoritative bullets inside the outer ghost-visibility zone.
     #[must_use]
     pub fn bullets_in_overlap_zone(&self) -> Vec<BulletTransfer> {
         self.bullets
             .iter()
-            .filter(|b| sector::is_in_overlap_zone(b.pos.x))
+            .filter(|b| sector::is_in_ghost_zone(b.pos.x))
             .map(Bullet::to_transfer)
             .collect()
     }
@@ -878,7 +878,7 @@ mod tests {
         });
         world.bullets.push(Bullet {
             owner_id: 2,
-            pos: vec2(300.0, 500.0),
+            pos: vec2(80.0, 500.0),
             vel: vec2(750.0, 0.0),
             ttl: 1.0,
         });

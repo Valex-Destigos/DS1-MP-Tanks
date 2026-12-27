@@ -18,6 +18,12 @@ pub mod arena {
     pub const HANDOFF_MIN_X: f32 = SECTOR_SPLIT_X - HANDOFF_HALF_WIDTH;
     pub const HANDOFF_MAX_X: f32 = SECTOR_SPLIT_X + HANDOFF_HALF_WIDTH;
 
+    /// Outer visibility margin (half default viewport width) beyond the handoff zone
+    /// so tanks and bullets visible to a neighbor-shard camera replicate symmetrically.
+    pub const GHOST_VISIBILITY_MARGIN: f32 = 640.0;
+    pub const GHOST_MIN_X: f32 = HANDOFF_MIN_X - GHOST_VISIBILITY_MARGIN;
+    pub const GHOST_MAX_X: f32 = HANDOFF_MAX_X + GHOST_VISIBILITY_MARGIN;
+
     /// Four balanced symmetric spawn points (2 in Sector A, 2 in Sector B).
     pub const SPAWN_POINTS: [Vec2; 4] = [
         Vec2::new(180.0, 220.0),
