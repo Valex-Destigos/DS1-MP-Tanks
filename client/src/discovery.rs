@@ -99,6 +99,7 @@ mod tests {
             sector,
             udp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
             tcp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port + 1000)),
+            verifying_key: [0u8; 32],
         }
     }
 

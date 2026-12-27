@@ -4,16 +4,18 @@ use crate::config::net;
 use crate::discovery::ClusterDirectory;
 use crate::mesh::{MeshEvent, ShardMeshHandle};
 use crate::session::ClientRegistry;
+use matchmaster::byzantine;
 use matchmaster::config::{
     checkpoint as cp_cfg, election as election_cfg, health as health_cfg, sequencer as seq_cfg,
 };
 use matchmaster::{
-    BullyAction, BullyElection, CheckpointStore, ClusterMembership, EventHoldbackQueue,
-    HeartbeatTracker, TotalOrderSequencer,
+    BullyAction, BullyElection, ByzantineDetector, CheckpointStore, ClusterMembership,
+    EventHoldbackQueue, HeartbeatTracker, NodeIdentity, TotalOrderSequencer,
 };
 use protocol::{
-    ClusterNodeInfo, EventId, GameEvent, InputFrame, NodeId, NodeRole, Packet, SectorCheckpoint,
-    SectorId, SequencedEvent, ShardMeshMessage, TankTransferState,
+    ByzantineFaultKind, ByzantineProof, ClusterNodeInfo, EventId, GameEvent, InputFrame, NodeId,
+    NodeRole, Packet, PeerReceiptCrossCheck, SectorCheckpoint, SectorId, SequencedEvent,
+    ShardMeshMessage, SignedEventReceipt, TankTransferState,
 };
 use simulation::{World, sector};
 use std::collections::{HashMap, HashSet};
@@ -31,6 +33,14 @@ struct RedirectRecord {
     new_udp_addr: SocketAddr,
     sector: SectorId,
     expires_at: Instant,
+}
+
+/// Optional fault-injection mode for testing Byzantine coordinator detection.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ByzantineFaultMode {
+    None,
+    EquivocateOnSeq(u64),
 }
 
 /// Multi-shard-capable authoritative UDP game server node.
@@ -75,6 +85,17 @@ pub struct ShardServer {
     holdback: EventHoldbackQueue,
     /// Monotonic local sequence counter for minting globally unique [`EventId`]s.
     next_local_event_seq: u64,
+    /// Ed25519 identity used to sign event receipts, cross-checks, and accusations.
+    identity: NodeIdentity,
+    /// Known Ed25519 public verifying keys indexed by [`NodeId`].
+    peer_keys: HashMap<NodeId, [u8; 32]>,
+    /// Dual-layer Byzantine coordinator fault detector.
+    byzantine: ByzantineDetector,
+    /// Sequenced events awaiting peer receipt cross-check confirmation before applying.
+    pending_cross_checks: HashMap<(NodeId, u64), (SequencedEvent, SignedEventReceipt)>,
+    /// Fault-injection hook (compiled only in unit/integration tests).
+    #[cfg(test)]
+    fault_mode: ByzantineFaultMode,
 }
 
 impl ShardServer {
@@ -85,6 +106,7 @@ impl ShardServer {
         directory: ClusterDirectory,
         mesh: ShardMeshHandle,
         mesh_rx: mpsc::UnboundedReceiver<MeshEvent>,
+        identity: NodeIdentity,
     ) -> io::Result<Self> {
         let socket = UdpSocket::bind(udp_bind_addr).await?;
         let info = self_info.read().await.clone();
@@ -109,6 +131,9 @@ impl ShardServer {
         } else {
             Some(Instant::now() + Duration::from_millis(election_cfg::INITIAL_ELECTION_DELAY_MS))
         };
+
+        let mut peer_keys = HashMap::new();
+        peer_keys.insert(info.node_id, identity.verifying_key_bytes());
 
         Ok(Self {
             socket,
@@ -136,6 +161,12 @@ impl ShardServer {
             sequencer: TotalOrderSequencer::new(info.node_id),
             holdback: EventHoldbackQueue::new(),
             next_local_event_seq: 1,
+            identity,
+            peer_keys,
+            byzantine: ByzantineDetector::new(),
+            pending_cross_checks: HashMap::new(),
+            #[cfg(test)]
+            fault_mode: ByzantineFaultMode::None,
         })
     }
 
@@ -323,6 +354,7 @@ impl ShardServer {
                 );
                 let peer_id = info.node_id;
                 let peer_role = info.role;
+                self.peer_keys.insert(peer_id, info.verifying_key);
                 self.membership.upsert_member(info);
                 self.health.register_peer(peer_id, now);
                 self.health.record_response(peer_id, now);
@@ -339,7 +371,7 @@ impl ShardServer {
             MeshEvent::PeerDisconnected(node_id) => {
                 println!("ShardMesh disconnected from node #{node_id}");
             }
-            MeshEvent::Message { from, msg } => self.handle_mesh_message(from, msg).await,
+            MeshEvent::Message { from, msg } => self.handle_mesh_message(from, *msg).await,
         }
     }
 
@@ -672,12 +704,14 @@ impl ShardServer {
                 let now = Instant::now();
                 // Ensure newly announced leader is known in our membership table.
                 if self.membership.member(leader_id).is_none() {
+                    let key = self.peer_keys.get(&leader_id).copied().unwrap_or([0u8; 32]);
                     self.membership.upsert_member(ClusterNodeInfo {
                         node_id: leader_id,
                         role: NodeRole::Matchmaster,
                         sector: SectorId::SectorA,
                         udp_addr,
                         tcp_addr,
+                        verifying_key: key,
                     });
                 }
                 let alive = self.membership.alive_member_ids();
@@ -692,8 +726,8 @@ impl ShardServer {
                         .await;
                 }
             }
-            ShardMeshMessage::OrderedEvent(ev) => {
-                self.handle_ordered_event(from, ev).await;
+            ShardMeshMessage::OrderedEvent { event, receipt } => {
+                self.handle_ordered_event(from, event, receipt).await;
             }
             ShardMeshMessage::EventAck { seq, worker_id } => {
                 self.sequencer.record_ack(seq, worker_id);
@@ -703,13 +737,36 @@ impl ShardServer {
                 worker_id,
             } => {
                 if self.self_info.read().await.role == NodeRole::Matchmaster {
-                    for ev in self.sequencer.events_from(missing_from_seq) {
+                    for event in self.sequencer.events_from(missing_from_seq) {
+                        let receipt = byzantine::sign_event_receipt(&self.identity, &event);
                         let _ = self
                             .mesh
-                            .send_to_node(worker_id, ShardMeshMessage::OrderedEvent(ev))
+                            .send_to_node(
+                                worker_id,
+                                ShardMeshMessage::OrderedEvent { event, receipt },
+                            )
                             .await;
                     }
                 }
+            }
+            ShardMeshMessage::ReceiptCrossCheck(check) => {
+                self.handle_receipt_cross_check(check).await;
+            }
+            ShardMeshMessage::ByzantineAccusation {
+                accused_leader,
+                kind,
+                proof,
+                accuser_id,
+                accuser_signature,
+            } => {
+                self.handle_byzantine_accusation(
+                    accused_leader,
+                    kind,
+                    proof,
+                    accuser_id,
+                    accuser_signature,
+                )
+                .await;
             }
         }
     }
@@ -754,29 +811,219 @@ impl ShardServer {
         let sequenced = self
             .sequencer
             .sequence_event(event_id, event, &recipients, now);
+
+        #[cfg(test)]
+        if self.fault_mode == ByzantineFaultMode::EquivocateOnSeq(sequenced.seq)
+            && recipients.len() >= 2
+        {
+            let mut sorted = recipients.clone();
+            sorted.sort_unstable();
+            let fake_event = SequencedEvent {
+                event: GameEvent::TankEliminated {
+                    victim_id: 999,
+                    killer_id: 888,
+                },
+                ..sequenced
+            };
+            let receipt_real = byzantine::sign_event_receipt(&self.identity, &sequenced);
+            let receipt_fake = byzantine::sign_event_receipt(&self.identity, &fake_event);
+
+            let _ = self
+                .mesh
+                .send_to_node(
+                    sorted[0],
+                    ShardMeshMessage::OrderedEvent {
+                        event: sequenced,
+                        receipt: receipt_real,
+                    },
+                )
+                .await;
+            let _ = self
+                .mesh
+                .send_to_node(
+                    sorted[1],
+                    ShardMeshMessage::OrderedEvent {
+                        event: fake_event,
+                        receipt: receipt_fake,
+                    },
+                )
+                .await;
+            return;
+        }
+
         self.apply_delivered_event(sequenced);
 
-        let msg = ShardMeshMessage::OrderedEvent(sequenced);
+        let receipt = byzantine::sign_event_receipt(&self.identity, &sequenced);
+        let msg = ShardMeshMessage::OrderedEvent {
+            event: sequenced,
+            receipt,
+        };
         for worker_id in recipients {
             let _ = self.mesh.send_to_node(worker_id, msg.clone()).await;
         }
     }
 
-    async fn handle_ordered_event(&mut self, from: NodeId, ev: SequencedEvent) {
+    async fn handle_ordered_event(
+        &mut self,
+        from: NodeId,
+        event: SequencedEvent,
+        receipt: SignedEventReceipt,
+    ) {
+        if self.byzantine.is_excluded(event.leader_id) {
+            return;
+        }
+
+        let Some(leader_key) = self.peer_keys.get(&event.leader_id).copied() else {
+            return;
+        };
+
+        if let Err(err) = self
+            .byzantine
+            .check_ordered_event(&leader_key, &event, &receipt)
+        {
+            let (kind, proof) = *err;
+            self.trigger_byzantine_replacement(event.leader_id, kind, proof)
+                .await;
+            return;
+        }
+
         let my_id = self.self_info.read().await.node_id;
         let ack = ShardMeshMessage::EventAck {
-            seq: ev.seq,
+            seq: event.seq,
             worker_id: my_id,
         };
         let _ = self.mesh.send_to_node(from, ack).await;
-        self.apply_delivered_event(ev);
 
-        if let Some(missing_from_seq) = self.last_missing_seq(ev.seq) {
+        let peer_workers: Vec<NodeId> = self
+            .mesh
+            .connected_peers()
+            .await
+            .into_iter()
+            .map(|p| p.node_id)
+            .filter(|&id| id != my_id && id != event.leader_id && !self.byzantine.is_excluded(id))
+            .collect();
+
+        if peer_workers.is_empty() {
+            // Single-worker mode: no peer witness available to cross-check against.
+            self.apply_delivered_event(event);
+        } else {
+            let check = byzantine::sign_cross_check(&self.identity, my_id, receipt);
+            let msg = ShardMeshMessage::ReceiptCrossCheck(check);
+            for witness in peer_workers {
+                let _ = self.mesh.send_to_node(witness, msg.clone()).await;
+            }
+            self.pending_cross_checks
+                .insert((event.leader_id, event.seq), (event, receipt));
+        }
+
+        if let Some(missing_from_seq) = self.last_missing_seq(event.seq) {
             let nack = ShardMeshMessage::EventNack {
                 missing_from_seq,
                 worker_id: my_id,
             };
             let _ = self.mesh.send_to_node(from, nack).await;
+        }
+    }
+
+    async fn handle_receipt_cross_check(&mut self, check: PeerReceiptCrossCheck) {
+        let leader_id = check.receipt.leader_id;
+        if self.byzantine.is_excluded(leader_id) {
+            return;
+        }
+        let Some(leader_key) = self.peer_keys.get(&leader_id).copied() else {
+            return;
+        };
+        let Some(witness_key) = self.peer_keys.get(&check.witness_id).copied() else {
+            return;
+        };
+
+        if let Err(err) = self
+            .byzantine
+            .check_peer_cross_check(&leader_key, &witness_key, &check)
+        {
+            let (kind, proof) = *err;
+            self.pending_cross_checks
+                .remove(&(leader_id, check.receipt.seq));
+            self.trigger_byzantine_replacement(leader_id, kind, proof)
+                .await;
+            return;
+        }
+
+        // Release the buffered event once at least one peer witness confirms the exact digest.
+        if let Some((event, local_receipt)) = self
+            .pending_cross_checks
+            .remove(&(leader_id, check.receipt.seq))
+            && local_receipt.payload_digest == check.receipt.payload_digest
+        {
+            self.apply_delivered_event(event);
+        }
+    }
+
+    async fn handle_byzantine_accusation(
+        &mut self,
+        accused_leader: NodeId,
+        kind: ByzantineFaultKind,
+        proof: ByzantineProof,
+        accuser_id: NodeId,
+        accuser_signature: protocol::SignatureBytes,
+    ) {
+        if self.byzantine.is_excluded(accused_leader) {
+            return;
+        }
+        if !byzantine::verify_accusation(
+            &self.peer_keys,
+            accused_leader,
+            kind,
+            &proof,
+            accuser_id,
+            &accuser_signature,
+        ) {
+            eprintln!("Ignoring unverified Byzantine accusation against node #{accused_leader}");
+            return;
+        }
+
+        self.byzantine.mark_byzantine(accused_leader);
+        self.excluded_leaders.insert(accused_leader);
+        self.pending_cross_checks
+            .retain(|(leader_id, _), _| *leader_id != accused_leader);
+        self.membership.mark_crashed(accused_leader);
+        if self.membership.leader_id == Some(accused_leader) {
+            self.membership.leader_id = None;
+            self.start_bully_election(Instant::now()).await;
+        }
+    }
+
+    async fn trigger_byzantine_replacement(
+        &mut self,
+        accused_leader: NodeId,
+        kind: ByzantineFaultKind,
+        proof: ByzantineProof,
+    ) {
+        let my_id = self.self_info.read().await.node_id;
+        eprintln!(
+            "Node #{my_id} detected Byzantine fault ({kind:?}) from Matchmaster #{accused_leader}; forcing Bully election"
+        );
+        self.byzantine.mark_byzantine(accused_leader);
+        self.excluded_leaders.insert(accused_leader);
+        self.pending_cross_checks
+            .retain(|(leader_id, _), _| *leader_id != accused_leader);
+        self.membership.mark_crashed(accused_leader);
+
+        let accuser_signature =
+            byzantine::sign_accusation(&self.identity, accused_leader, kind, &proof, my_id);
+        let msg = ShardMeshMessage::ByzantineAccusation {
+            accused_leader,
+            kind,
+            proof,
+            accuser_id: my_id,
+            accuser_signature,
+        };
+        self.mesh.broadcast(&msg).await;
+
+        if self.membership.leader_id == Some(accused_leader) || self.membership.leader_id.is_none()
+        {
+            self.membership.leader_id = None;
+            self.start_bully_election(Instant::now()).await;
         }
     }
 
@@ -802,10 +1049,11 @@ impl ShardServer {
             return;
         }
         let interval = Duration::from_millis(seq_cfg::ACK_RETRANSMIT_INTERVAL_MS);
-        for (worker_id, ev) in self.sequencer.due_retransmissions(now, interval) {
+        for (worker_id, event) in self.sequencer.due_retransmissions(now, interval) {
+            let receipt = byzantine::sign_event_receipt(&self.identity, &event);
             let _ = self
                 .mesh
-                .send_to_node(worker_id, ShardMeshMessage::OrderedEvent(ev))
+                .send_to_node(worker_id, ShardMeshMessage::OrderedEvent { event, receipt })
                 .await;
         }
     }
@@ -1009,40 +1257,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     async fn spawn_test_node(node_id: NodeId, sector: SectorId) -> (ShardServer, ClusterNodeInfo) {
-        let info = ClusterNodeInfo {
-            node_id,
-            role: NodeRole::Worker,
-            sector,
-            udp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            tcp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        };
-        let self_state = Arc::new(RwLock::new(info));
-        let directory = Arc::new(RwLock::new(std::collections::BTreeMap::new()));
-        let (mesh, tcp_addr, mesh_rx) = ShardMeshHandle::bind(
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            Arc::clone(&self_state),
-        )
-        .await
-        .unwrap();
-
-        let server = ShardServer::bind(
-            "127.0.0.1:0",
-            Arc::clone(&self_state),
-            directory,
-            mesh,
-            mesh_rx,
-        )
-        .await
-        .unwrap();
-        let udp_addr = server.local_addr().unwrap();
-
-        {
-            let mut guard = self_state.write().await;
-            guard.udp_addr = udp_addr;
-            guard.tcp_addr = tcp_addr;
-        }
-        let advertised = self_state.read().await.clone();
-        (server, advertised)
+        spawn_test_node_with_role(node_id, sector, NodeRole::Worker).await
     }
 
     #[tokio::test]
@@ -1145,12 +1360,14 @@ mod tests {
         sector: SectorId,
         role: NodeRole,
     ) -> (ShardServer, ClusterNodeInfo) {
+        let identity = NodeIdentity::generate();
         let info = ClusterNodeInfo {
             node_id,
             role,
             sector,
             udp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             tcp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            verifying_key: identity.verifying_key_bytes(),
         };
         let self_state = Arc::new(RwLock::new(info));
         let directory = Arc::new(RwLock::new(std::collections::BTreeMap::new()));
@@ -1167,6 +1384,7 @@ mod tests {
             directory,
             mesh,
             mesh_rx,
+            identity,
         )
         .await
         .unwrap();
@@ -1502,5 +1720,99 @@ mod tests {
         }
         assert!(!w1.world.match_active);
         assert!(!w2.world.match_active);
+    }
+
+    #[tokio::test]
+    async fn byzantine_equivocating_matchmaster_is_caught_and_replaced() {
+        let (mut evil_master, info_m) =
+            spawn_test_node_with_role(3, SectorId::SectorB, NodeRole::Matchmaster).await;
+        evil_master.fault_mode = ByzantineFaultMode::EquivocateOnSeq(1);
+        let (mut w1, info_w1) =
+            spawn_test_node_with_role(1, SectorId::SectorA, NodeRole::Worker).await;
+        let (mut w2, info_w2) =
+            spawn_test_node_with_role(2, SectorId::SectorB, NodeRole::Worker).await;
+
+        w1.mesh.ensure_connected(info_m.clone()).await;
+        w2.mesh.ensure_connected(info_m.clone()).await;
+        w1.mesh.ensure_connected(info_w2.clone()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while evil_master.mesh.connected_peers().await.len() < 2
+            || w1.mesh.connected_peers().await.len() < 2
+            || w2.mesh.connected_peers().await.len() < 2
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        drain_mesh(&mut evil_master).await;
+        drain_mesh(&mut w1).await;
+        drain_mesh(&mut w2).await;
+
+        // Equivocating Matchmaster signs conflicting events for seq = 1 and sends them to w1 vs w2!
+        let ev_id = EventId {
+            origin_node: info_w1.node_id,
+            local_seq: 1,
+        };
+        evil_master
+            .sequence_and_broadcast(
+                ev_id,
+                GameEvent::TankEliminated {
+                    victim_id: 20,
+                    killer_id: 10,
+                },
+                Instant::now(),
+            )
+            .await;
+
+        // Workers cross-check over TCP, detect equivocation, mark node #3 Byzantine,
+        // broadcast ByzantineAccusation, and elect node #2 as the new honest Matchmaster!
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !w1.byzantine.is_excluded(3)
+            || !w2.byzantine.is_excluded(3)
+            || w1.membership.leader_id != Some(2)
+            || w2.membership.leader_id != Some(2)
+        {
+            drain_mesh(&mut w1).await;
+            drain_mesh(&mut w2).await;
+            drain_mesh(&mut evil_master).await;
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "failed to replace Byzantine leader (w1_excl={}, w2_excl={}, w1_lead={:?}, w2_lead={:?})",
+                w1.byzantine.is_excluded(3),
+                w2.byzantine.is_excluded(3),
+                w1.membership.leader_id,
+                w2.membership.leader_id,
+            );
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Neither fraudulent proposal mutated simulation scores!
+        assert!(w1.world.scores.is_empty());
+        assert!(w2.world.scores.is_empty());
+        assert_eq!(w2.self_info.read().await.role, NodeRole::Matchmaster);
+
+        // New honest Matchmaster (#2) sequences a legitimate event; #1 verifies & applies cleanly!
+        let clean_id = EventId {
+            origin_node: info_w2.node_id,
+            local_seq: 1,
+        };
+        w2.sequence_and_broadcast(
+            clean_id,
+            GameEvent::TankEliminated {
+                victim_id: 20,
+                killer_id: 10,
+            },
+            Instant::now(),
+        )
+        .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while w1.world.scores.get(&10) != Some(&1) {
+            drain_mesh(&mut w1).await;
+            drain_mesh(&mut w2).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(w2.world.scores.get(&10), Some(&1));
     }
 }

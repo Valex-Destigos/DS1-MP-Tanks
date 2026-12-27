@@ -74,6 +74,61 @@ pub enum NodeRole {
     Matchmaster,
 }
 
+/// Compact serde wrapper for 64-byte Ed25519 signatures over `postcard`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignatureBytes(pub [u8; 64]);
+
+impl Serialize for SignatureBytes {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for SignatureBytes {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SigVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SigVisitor {
+            type Value = SignatureBytes;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a 64-byte Ed25519 signature")
+            }
+
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let arr: [u8; 64] = v
+                    .try_into()
+                    .map_err(|_| E::invalid_length(v.len(), &self))?;
+                Ok(SignatureBytes(arr))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut arr = [0u8; 64];
+                for (i, byte) in arr.iter_mut().enumerate() {
+                    *byte = seq
+                        .next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
+                }
+                Ok(SignatureBytes(arr))
+            }
+        }
+
+        deserializer.deserialize_bytes(SigVisitor)
+    }
+}
+
 /// Advertised endpoint and identity metadata for a discovered cluster server.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ClusterNodeInfo {
@@ -82,6 +137,7 @@ pub struct ClusterNodeInfo {
     pub sector: SectorId,
     pub udp_addr: SocketAddr,
     pub tcp_addr: SocketAddr,
+    pub verifying_key: [u8; 32],
 }
 
 /// Identifies who originated a multicast discovery probe.
@@ -236,7 +292,10 @@ pub enum ShardMeshMessage {
         event_id: EventId,
         event: GameEvent,
     },
-    OrderedEvent(SequencedEvent),
+    OrderedEvent {
+        event: SequencedEvent,
+        receipt: SignedEventReceipt,
+    },
     EventAck {
         seq: u64,
         worker_id: NodeId,
@@ -244,6 +303,14 @@ pub enum ShardMeshMessage {
     EventNack {
         missing_from_seq: u64,
         worker_id: NodeId,
+    },
+    ReceiptCrossCheck(PeerReceiptCrossCheck),
+    ByzantineAccusation {
+        accused_leader: NodeId,
+        kind: ByzantineFaultKind,
+        proof: ByzantineProof,
+        accuser_id: NodeId,
+        accuser_signature: SignatureBytes,
     },
 }
 
@@ -341,6 +408,46 @@ pub struct SequencedEvent {
     pub event: GameEvent,
 }
 
+/// Cryptographically signed receipt committing the Matchmaster to `(seq, event_id, payload_digest)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SignedEventReceipt {
+    pub seq: u64,
+    pub event_id: EventId,
+    pub leader_id: NodeId,
+    pub payload_digest: [u8; 32],
+    pub leader_signature: SignatureBytes,
+}
+
+/// Specific Byzantine anomaly detected on the Matchmaster's coordination log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum ByzantineFaultKind {
+    InvalidSignature,
+    DigestMismatch,
+    Equivocation,
+    ContradictorySequence,
+}
+
+/// Verifiable cryptographic evidence backing a [`ShardMeshMessage::ByzantineAccusation`].
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub enum ByzantineProof {
+    Equivocation {
+        receipt_a: SignedEventReceipt,
+        receipt_b: SignedEventReceipt,
+    },
+    InvalidReceipt {
+        event: SequencedEvent,
+        receipt: SignedEventReceipt,
+    },
+}
+
+/// Witness-signed copy of a Matchmaster receipt exchanged among workers for cross-validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PeerReceiptCrossCheck {
+    pub receipt: SignedEventReceipt,
+    pub witness_id: NodeId,
+    pub witness_signature: SignatureBytes,
+}
+
 pub fn serialize_packet(packet: &Packet) -> Result<Vec<u8>, Error> {
     postcard::to_allocvec(packet)
 }
@@ -367,6 +474,18 @@ pub fn serialize_mesh_message(msg: &ShardMeshMessage) -> Result<Vec<u8>, Error> 
 /// Deserializes a [`ShardMeshMessage`] received over TCP.
 pub fn deserialize_mesh_message(bytes: &[u8]) -> Result<ShardMeshMessage, Error> {
     postcard::from_bytes(bytes)
+}
+
+/// Canonical binary encoding of a [`SequencedEvent`] for SHA-256 digesting.
+#[must_use]
+pub fn serialize_event_canonical(event: &SequencedEvent) -> Vec<u8> {
+    postcard::to_allocvec(event).expect("SequencedEvent serialization cannot fail")
+}
+
+/// Canonical binary encoding of a [`ByzantineProof`] for accusation signing.
+#[must_use]
+pub fn serialize_proof_canonical(proof: &ByzantineProof) -> Vec<u8> {
+    postcard::to_allocvec(proof).expect("ByzantineProof serialization cannot fail")
 }
 
 #[cfg(test)]
@@ -453,6 +572,7 @@ mod tests {
             sector: SectorId::SectorA,
             udp_addr: "192.168.1.10:25565".parse().unwrap(),
             tcp_addr: "192.168.1.10:26565".parse().unwrap(),
+            verifying_key: [1u8; 32],
         };
 
         let packets = vec![
@@ -535,6 +655,7 @@ mod tests {
                 sector: SectorId::SectorA,
                 udp_addr: addr,
                 tcp_addr: "127.0.0.1:26566".parse().unwrap(),
+                verifying_key: [2u8; 32],
             }),
             ShardMeshMessage::GhostSync {
                 source_sector: SectorId::SectorA,
@@ -595,19 +716,31 @@ mod tests {
                     killer_id: 1,
                 },
             },
-            ShardMeshMessage::OrderedEvent(SequencedEvent {
-                seq: 7,
-                event_id: EventId {
-                    origin_node: 1,
-                    local_seq: 4,
+            ShardMeshMessage::OrderedEvent {
+                event: SequencedEvent {
+                    seq: 7,
+                    event_id: EventId {
+                        origin_node: 1,
+                        local_seq: 4,
+                    },
+                    leader_id: 3,
+                    event: GameEvent::PowerUpCollected {
+                        powerup_id: 1,
+                        tank_id: 2,
+                        kind: PowerUpKind::SpeedBoost,
+                    },
                 },
-                leader_id: 3,
-                event: GameEvent::PowerUpCollected {
-                    powerup_id: 1,
-                    tank_id: 2,
-                    kind: PowerUpKind::SpeedBoost,
+                receipt: SignedEventReceipt {
+                    seq: 7,
+                    event_id: EventId {
+                        origin_node: 1,
+                        local_seq: 4,
+                    },
+                    leader_id: 3,
+                    payload_digest: [9u8; 32],
+                    leader_signature: SignatureBytes([7u8; 64]),
                 },
-            }),
+            },
             ShardMeshMessage::EventAck {
                 seq: 7,
                 worker_id: 2,
@@ -615,6 +748,48 @@ mod tests {
             ShardMeshMessage::EventNack {
                 missing_from_seq: 5,
                 worker_id: 2,
+            },
+            ShardMeshMessage::ReceiptCrossCheck(PeerReceiptCrossCheck {
+                receipt: SignedEventReceipt {
+                    seq: 7,
+                    event_id: EventId {
+                        origin_node: 1,
+                        local_seq: 4,
+                    },
+                    leader_id: 3,
+                    payload_digest: [9u8; 32],
+                    leader_signature: SignatureBytes([7u8; 64]),
+                },
+                witness_id: 2,
+                witness_signature: SignatureBytes([5u8; 64]),
+            }),
+            ShardMeshMessage::ByzantineAccusation {
+                accused_leader: 3,
+                kind: ByzantineFaultKind::Equivocation,
+                proof: ByzantineProof::Equivocation {
+                    receipt_a: SignedEventReceipt {
+                        seq: 7,
+                        event_id: EventId {
+                            origin_node: 1,
+                            local_seq: 4,
+                        },
+                        leader_id: 3,
+                        payload_digest: [9u8; 32],
+                        leader_signature: SignatureBytes([7u8; 64]),
+                    },
+                    receipt_b: SignedEventReceipt {
+                        seq: 7,
+                        event_id: EventId {
+                            origin_node: 1,
+                            local_seq: 4,
+                        },
+                        leader_id: 3,
+                        payload_digest: [8u8; 32],
+                        leader_signature: SignatureBytes([6u8; 64]),
+                    },
+                },
+                accuser_id: 1,
+                accuser_signature: SignatureBytes([4u8; 64]),
             },
         ];
 
