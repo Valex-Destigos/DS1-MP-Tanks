@@ -44,6 +44,25 @@ pub enum SplitAxis {
     Y,
 }
 
+/// Live region migration directive issued by the Matchmaster to a source shard primary.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub enum RegionMigrationOp {
+    Split {
+        kept_region: Region,
+        new_region: Region,
+        target_node: NodeId,
+    },
+    Merge {
+        absorbed_region: RegionId,
+        survivor_region: Region,
+        survivor_node: NodeId,
+    },
+    Move {
+        region: Region,
+        target_node: NodeId,
+    },
+}
+
 /// Axis-aligned 2D rectangle representing a spatial region's authoritative bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Rect {
@@ -440,6 +459,22 @@ pub enum ShardMeshMessage {
     TakeoverRegion {
         region: Region,
         crashed_node: NodeId,
+    },
+    RegionMigrationOrder {
+        op: RegionMigrationOp,
+        epoch: u64,
+    },
+    RegionTransfer {
+        region: Region,
+        tanks: Vec<TankTransferState>,
+        bullets: Vec<BulletTransfer>,
+        client_routes: Vec<(u32, SocketAddr)>,
+        epoch: u64,
+    },
+    RegionTransferAck {
+        region_id: RegionId,
+        new_owner: NodeId,
+        epoch: u64,
     },
     Election {
         candidate_id: NodeId,
@@ -912,6 +947,26 @@ mod tests {
             ShardMeshMessage::TakeoverRegion {
                 region: region_a,
                 crashed_node: 1,
+            },
+            ShardMeshMessage::RegionMigrationOrder {
+                op: RegionMigrationOp::Split {
+                    kept_region: Region::new(1, Rect::new(0.0, 0.0, 1000.0, 700.0)),
+                    new_region: Region::new(3, Rect::new(0.0, 700.0, 1000.0, 700.0)),
+                    target_node: 4,
+                },
+                epoch: 3,
+            },
+            ShardMeshMessage::RegionTransfer {
+                region: Region::new(3, Rect::new(0.0, 700.0, 1000.0, 700.0)),
+                tanks: Vec::new(),
+                bullets: Vec::new(),
+                client_routes: vec![(99, "127.0.0.1:41000".parse().unwrap())],
+                epoch: 3,
+            },
+            ShardMeshMessage::RegionTransferAck {
+                region_id: 3,
+                new_owner: 4,
+                epoch: 3,
             },
             ShardMeshMessage::Election { candidate_id: 2 },
             ShardMeshMessage::Answer { responder_id: 3 },

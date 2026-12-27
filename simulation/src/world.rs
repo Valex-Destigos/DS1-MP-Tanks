@@ -391,6 +391,20 @@ impl World {
         self.bullets.iter().map(Bullet::to_transfer).collect()
     }
 
+    /// Drains and exports all authoritative bullets whose positions lie inside `rect`.
+    pub fn drain_bullets_in_rect(&mut self, rect: protocol::Rect) -> Vec<BulletTransfer> {
+        let mut drained = Vec::new();
+        self.bullets.retain(|b| {
+            if rect.contains_partition(b.pos, arena::SIZE) {
+                drained.push(b.to_transfer());
+                false
+            } else {
+                true
+            }
+        });
+        drained
+    }
+
     /// Returns `true` if any ghost bullets are currently stored from any neighbor region.
     #[must_use]
     pub fn has_ghost_bullets(&self) -> bool {

@@ -10,13 +10,14 @@ use matchmaster::config::{
 };
 use matchmaster::{
     BullyAction, BullyElection, ByzantineDetector, CheckpointStore, ClusterMembership,
-    EventHoldbackQueue, HeartbeatTracker, NodeIdentity, TotalOrderSequencer,
+    EventHoldbackQueue, HeartbeatTracker, MergePlan, MovePlan, NodeIdentity, SplitPlan,
+    TotalOrderSequencer,
 };
 use protocol::{
     ByzantineFaultKind, ByzantineProof, ClusterNodeInfo, DEFAULT_REGION_A, DebugShardSnapshot,
     EventId, GameEvent, InputFrame, NodeId, NodeRole, Packet, PeerReceiptCrossCheck, Region,
-    RegionCheckpoint, RegionId, SequencedEvent, ShardMeshMessage, SignedEventReceipt,
-    TankTransferState,
+    RegionCheckpoint, RegionId, RegionMigrationOp, SequencedEvent, ShardMeshMessage,
+    SignedEventReceipt, SplitAxis, TankTransferState,
 };
 use simulation::{World, sector};
 use std::collections::{HashMap, HashSet};
@@ -34,6 +35,32 @@ struct RedirectRecord {
     new_udp_addr: SocketAddr,
     region_id: RegionId,
     expires_at: Instant,
+}
+
+/// In-flight region migration orchestrated by the Matchmaster awaiting `RegionTransferAck`.
+#[derive(Clone, Copy, Debug)]
+enum PendingMigration {
+    Split(SplitPlan),
+    Merge(MergePlan),
+    Move(MovePlan),
+}
+
+impl PendingMigration {
+    fn matches_ack(&self, region_id: RegionId, new_owner: NodeId, epoch: u64) -> bool {
+        match self {
+            Self::Split(p) => {
+                p.new_region.id == region_id && p.target_node == new_owner && p.next_epoch == epoch
+            }
+            Self::Merge(p) => {
+                p.survivor_region.id == region_id
+                    && p.survivor_node == new_owner
+                    && p.next_epoch == epoch
+            }
+            Self::Move(p) => {
+                p.region.id == region_id && p.target_node == new_owner && p.next_epoch == epoch
+            }
+        }
+    }
 }
 
 /// Optional fault-injection mode for testing Byzantine coordinator detection.
@@ -100,6 +127,8 @@ pub struct ShardServer {
     byzantine: ByzantineDetector,
     /// Sequenced events awaiting peer receipt cross-check confirmation before applying.
     pending_cross_checks: HashMap<(NodeId, u64), (SequencedEvent, SignedEventReceipt)>,
+    /// Live split/merge/move migration awaiting `RegionTransferAck` on the Matchmaster.
+    pending_migration: Option<PendingMigration>,
     /// Fault-injection hook (compiled only in unit/integration tests).
     #[cfg(test)]
     fault_mode: ByzantineFaultMode,
@@ -183,6 +212,7 @@ impl ShardServer {
             peer_keys,
             byzantine: ByzantineDetector::new(),
             pending_cross_checks: HashMap::new(),
+            pending_migration: None,
             #[cfg(test)]
             fault_mode: ByzantineFaultMode::None,
         })
@@ -907,6 +937,27 @@ impl ShardServer {
             } => {
                 self.handle_region_takeover(region, crashed_node).await;
             }
+            ShardMeshMessage::RegionMigrationOrder { op, epoch } => {
+                self.execute_migration_op(op, epoch).await;
+            }
+            ShardMeshMessage::RegionTransfer {
+                region,
+                tanks,
+                bullets,
+                client_routes,
+                epoch,
+            } => {
+                self.handle_region_transfer(region, tanks, bullets, client_routes, epoch)
+                    .await;
+            }
+            ShardMeshMessage::RegionTransferAck {
+                region_id,
+                new_owner,
+                epoch,
+            } => {
+                self.handle_region_transfer_ack(region_id, new_owner, epoch)
+                    .await;
+            }
             ShardMeshMessage::Election { candidate_id } => {
                 let now = Instant::now();
                 let alive = self.membership.alive_member_ids();
@@ -1580,6 +1631,462 @@ impl ShardServer {
                     .await;
             }
         }
+    }
+
+    /// Matchmaster API: validates and initiates a live 2D split of `region_id` along `axis`.
+    #[allow(dead_code)]
+    pub async fn request_split_region(
+        &mut self,
+        region_id: RegionId,
+        axis: SplitAxis,
+        coord: Option<f32>,
+        target_node: Option<NodeId>,
+    ) -> Result<SplitPlan, String> {
+        self.ensure_matchmaster_for_migration().await?;
+        let min_extent = 2.0 * simulation::config::arena::HANDOFF_HALF_WIDTH;
+        let plan = self
+            .membership
+            .plan_split(region_id, axis, coord, target_node, min_extent)?;
+        self.pending_migration = Some(PendingMigration::Split(plan));
+
+        let op = RegionMigrationOp::Split {
+            kept_region: plan.kept_region,
+            new_region: plan.new_region,
+            target_node: plan.target_node,
+        };
+        let my_id = self.self_info.read().await.node_id;
+        if plan.source_node == my_id {
+            self.execute_migration_op(op, plan.next_epoch).await;
+        } else {
+            let _ = self
+                .mesh
+                .send_to_node(
+                    plan.source_node,
+                    ShardMeshMessage::RegionMigrationOrder {
+                        op,
+                        epoch: plan.next_epoch,
+                    },
+                )
+                .await;
+        }
+        Ok(plan)
+    }
+
+    /// Matchmaster API: validates and initiates a live merge of two edge-adjacent regions.
+    #[allow(dead_code)]
+    pub async fn request_merge_regions(
+        &mut self,
+        survivor_id: RegionId,
+        absorbed_id: RegionId,
+    ) -> Result<MergePlan, String> {
+        self.ensure_matchmaster_for_migration().await?;
+        let plan = self.membership.plan_merge(survivor_id, absorbed_id)?;
+        self.pending_migration = Some(PendingMigration::Merge(plan));
+
+        let op = RegionMigrationOp::Merge {
+            absorbed_region: plan.absorbed_region,
+            survivor_region: plan.survivor_region,
+            survivor_node: plan.survivor_node,
+        };
+        let my_id = self.self_info.read().await.node_id;
+        if plan.absorbed_node == my_id {
+            self.execute_migration_op(op, plan.next_epoch).await;
+        } else {
+            let _ = self
+                .mesh
+                .send_to_node(
+                    plan.absorbed_node,
+                    ShardMeshMessage::RegionMigrationOrder {
+                        op,
+                        epoch: plan.next_epoch,
+                    },
+                )
+                .await;
+        }
+        Ok(plan)
+    }
+
+    /// Matchmaster API: validates and initiates a live wholesale move of `region_id` to `target_node`.
+    #[allow(dead_code)]
+    pub async fn request_move_region(
+        &mut self,
+        region_id: RegionId,
+        target_node: NodeId,
+    ) -> Result<MovePlan, String> {
+        self.ensure_matchmaster_for_migration().await?;
+        let plan = self.membership.plan_move(region_id, target_node)?;
+        self.pending_migration = Some(PendingMigration::Move(plan));
+
+        let op = RegionMigrationOp::Move {
+            region: plan.region,
+            target_node: plan.target_node,
+        };
+        let my_id = self.self_info.read().await.node_id;
+        if plan.source_node == my_id {
+            self.execute_migration_op(op, plan.next_epoch).await;
+        } else {
+            let _ = self
+                .mesh
+                .send_to_node(
+                    plan.source_node,
+                    ShardMeshMessage::RegionMigrationOrder {
+                        op,
+                        epoch: plan.next_epoch,
+                    },
+                )
+                .await;
+        }
+        Ok(plan)
+    }
+
+    async fn ensure_matchmaster_for_migration(&self) -> Result<(), String> {
+        let info = self.self_info.read().await.clone();
+        if info.role != NodeRole::Matchmaster {
+            let leader = self
+                .membership
+                .leader_id
+                .map_or_else(|| "unknown".to_owned(), |id| format!("Node #{id}"));
+            return Err(format!(
+                "Node #{} is not the current Matchmaster (leader: {leader})",
+                info.node_id
+            ));
+        }
+        if self.pending_migration.is_some() {
+            return Err("Another region migration is already in progress".to_owned());
+        }
+        Ok(())
+    }
+
+    async fn resolve_node_udp(&self, node_id: NodeId) -> Option<SocketAddr> {
+        if let Some(m) = self.membership.member(node_id) {
+            return Some(m.udp_addr);
+        }
+        let info = self.self_info.read().await;
+        if info.node_id == node_id {
+            return Some(info.udp_addr);
+        }
+        drop(info);
+        self.mesh
+            .connected_peers()
+            .await
+            .into_iter()
+            .find(|p| p.node_id == node_id)
+            .map(|p| p.udp_addr)
+    }
+
+    async fn execute_migration_op(&mut self, op: RegionMigrationOp, epoch: u64) {
+        let now = Instant::now();
+        let my_id = self.self_info.read().await.node_id;
+
+        match op {
+            RegionMigrationOp::Split {
+                kept_region,
+                new_region,
+                target_node,
+            } => {
+                let tank_ids: Vec<u32> = self
+                    .world
+                    .tanks()
+                    .filter(|t| {
+                        self.tank_regions
+                            .get(&t.id)
+                            .copied()
+                            .unwrap_or(kept_region.id)
+                            == kept_region.id
+                            && new_region
+                                .bounds
+                                .contains_partition(t.pos, simulation::config::arena::SIZE)
+                    })
+                    .map(|t| t.id)
+                    .collect();
+                let bullets = self.world.drain_bullets_in_rect(new_region.bounds);
+                let (tanks, client_routes) = self
+                    .extract_and_redirect_tanks(&tank_ids, new_region.id, target_node, now)
+                    .await;
+                self.dispatch_region_transfer(
+                    target_node,
+                    new_region,
+                    tanks,
+                    bullets,
+                    client_routes,
+                    epoch,
+                )
+                .await;
+            }
+            RegionMigrationOp::Merge {
+                absorbed_region,
+                survivor_region,
+                survivor_node,
+            } => {
+                if survivor_node == my_id {
+                    let affected: Vec<u32> = self
+                        .tank_regions
+                        .iter()
+                        .filter_map(|(&tid, &rid)| (rid == absorbed_region).then_some(tid))
+                        .collect();
+                    for tid in affected {
+                        self.tank_regions.insert(tid, survivor_region.id);
+                        if let Some(addr) = self.clients.addr_for_tank(tid) {
+                            self.send_packet(
+                                &Packet::AssignTank {
+                                    tank_id: tid,
+                                    region_id: survivor_region.id,
+                                },
+                                addr,
+                            )
+                            .await;
+                        }
+                    }
+                    self.owned_regions.remove(&absorbed_region);
+                    self.world.clear_ghosts_from_region(absorbed_region);
+                    self.send_transfer_ack(survivor_region.id, my_id, epoch)
+                        .await;
+                    return;
+                }
+
+                let tank_ids: Vec<u32> = self
+                    .world
+                    .tanks()
+                    .filter(|t| {
+                        self.tank_regions
+                            .get(&t.id)
+                            .copied()
+                            .unwrap_or(absorbed_region)
+                            == absorbed_region
+                    })
+                    .map(|t| t.id)
+                    .collect();
+                let absorbed_bounds = self
+                    .membership
+                    .region(absorbed_region)
+                    .map(|r| r.bounds)
+                    .unwrap_or(survivor_region.bounds);
+                let bullets = self.world.drain_bullets_in_rect(absorbed_bounds);
+                self.owned_regions.remove(&absorbed_region);
+                self.world.clear_ghosts_from_region(absorbed_region);
+                let (tanks, client_routes) = self
+                    .extract_and_redirect_tanks(&tank_ids, survivor_region.id, survivor_node, now)
+                    .await;
+                self.dispatch_region_transfer(
+                    survivor_node,
+                    survivor_region,
+                    tanks,
+                    bullets,
+                    client_routes,
+                    epoch,
+                )
+                .await;
+            }
+            RegionMigrationOp::Move {
+                region,
+                target_node,
+            } => {
+                let tank_ids: Vec<u32> = self
+                    .world
+                    .tanks()
+                    .filter(|t| {
+                        self.tank_regions.get(&t.id).copied().unwrap_or(region.id) == region.id
+                    })
+                    .map(|t| t.id)
+                    .collect();
+                let bullets = self.world.drain_bullets_in_rect(region.bounds);
+                self.owned_regions.remove(&region.id);
+                let (tanks, client_routes) = self
+                    .extract_and_redirect_tanks(&tank_ids, region.id, target_node, now)
+                    .await;
+                self.dispatch_region_transfer(
+                    target_node,
+                    region,
+                    tanks,
+                    bullets,
+                    client_routes,
+                    epoch,
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn extract_and_redirect_tanks(
+        &mut self,
+        tank_ids: &[u32],
+        target_region_id: RegionId,
+        target_node: NodeId,
+        now: Instant,
+    ) -> (Vec<TankTransferState>, Vec<(u32, SocketAddr)>) {
+        let target_udp = self.resolve_node_udp(target_node).await;
+        let mut tanks = Vec::with_capacity(tank_ids.len());
+        let mut client_routes = Vec::new();
+
+        for &tank_id in tank_ids {
+            if let Some(state) = self.world.export_tank(tank_id) {
+                tanks.push(state);
+            }
+            self.tank_regions.remove(&tank_id);
+            if let Some(addr) = self
+                .clients
+                .remove_by_tank_id(tank_id)
+                .or_else(|| self.pending_clients.remove(&tank_id))
+            {
+                client_routes.push((tank_id, addr));
+                if let Some(new_udp_addr) = target_udp {
+                    self.recent_redirects.insert(
+                        addr,
+                        RedirectRecord {
+                            tank_id,
+                            new_udp_addr,
+                            region_id: target_region_id,
+                            expires_at: now + self.client_timeout,
+                        },
+                    );
+                    self.send_packet(
+                        &Packet::RedirectShard {
+                            tank_id,
+                            new_udp_addr,
+                            region_id: target_region_id,
+                        },
+                        addr,
+                    )
+                    .await;
+                }
+            }
+        }
+        (tanks, client_routes)
+    }
+
+    async fn dispatch_region_transfer(
+        &mut self,
+        target_node: NodeId,
+        region: Region,
+        tanks: Vec<TankTransferState>,
+        bullets: Vec<protocol::BulletTransfer>,
+        client_routes: Vec<(u32, SocketAddr)>,
+        epoch: u64,
+    ) {
+        let my_id = self.self_info.read().await.node_id;
+        if target_node == my_id {
+            self.handle_region_transfer(region, tanks, bullets, client_routes, epoch)
+                .await;
+        } else {
+            let msg = ShardMeshMessage::RegionTransfer {
+                region,
+                tanks,
+                bullets,
+                client_routes,
+                epoch,
+            };
+            let _ = self.mesh.send_to_node(target_node, msg).await;
+        }
+    }
+
+    async fn handle_region_transfer(
+        &mut self,
+        region: Region,
+        tanks: Vec<TankTransferState>,
+        bullets: Vec<protocol::BulletTransfer>,
+        client_routes: Vec<(u32, SocketAddr)>,
+        epoch: u64,
+    ) {
+        let now = Instant::now();
+        let my_id = self.self_info.read().await.node_id;
+        self.owned_regions.insert(region.id);
+        self.world.clear_ghosts_from_region(region.id);
+
+        for tank in &tanks {
+            self.world.import_tank(tank);
+            self.tank_regions.insert(tank.id, region.id);
+        }
+        for bullet in bullets {
+            self.world.spawn_transferred_bullet(bullet);
+        }
+        for (tank_id, addr) in client_routes {
+            self.pending_clients.remove(&tank_id);
+            self.early_resumes.remove(&tank_id);
+            self.recent_redirects.remove(&addr);
+            self.clients.ensure_transferred(addr, tank_id, now);
+            self.send_packet(
+                &Packet::AssignTank {
+                    tank_id,
+                    region_id: region.id,
+                },
+                addr,
+            )
+            .await;
+            let snap = Packet::ServerSnap(self.world.snapshot());
+            self.send_packet(&snap, addr).await;
+        }
+
+        println!(
+            "Node #{my_id} imported region #{} (epoch {epoch}, {} tank(s))",
+            region.id,
+            tanks.len()
+        );
+        self.send_transfer_ack(region.id, my_id, epoch).await;
+    }
+
+    async fn send_transfer_ack(&mut self, region_id: RegionId, new_owner: NodeId, epoch: u64) {
+        if self.self_info.read().await.role == NodeRole::Matchmaster {
+            self.handle_region_transfer_ack(region_id, new_owner, epoch)
+                .await;
+        } else if let Some(leader_id) = self.membership.leader_id {
+            let _ = self
+                .mesh
+                .send_to_node(
+                    leader_id,
+                    ShardMeshMessage::RegionTransferAck {
+                        region_id,
+                        new_owner,
+                        epoch,
+                    },
+                )
+                .await;
+        }
+    }
+
+    async fn handle_region_transfer_ack(
+        &mut self,
+        region_id: RegionId,
+        new_owner: NodeId,
+        epoch: u64,
+    ) {
+        let Some(pending) = self.pending_migration else {
+            return;
+        };
+        if !pending.matches_ack(region_id, new_owner, epoch) {
+            return;
+        }
+        self.pending_migration = None;
+        match pending {
+            PendingMigration::Split(plan) => {
+                self.membership.commit_split(&plan);
+                println!(
+                    "Committed live split -> Region #{} (node #{}) + Region #{} (node #{}) at epoch {}",
+                    plan.kept_region.id,
+                    plan.source_node,
+                    plan.new_region.id,
+                    plan.target_node,
+                    self.membership.topology_epoch
+                );
+            }
+            PendingMigration::Merge(plan) => {
+                self.membership.commit_merge(&plan);
+                println!(
+                    "Committed live merge -> Region #{} absorbed into Region #{} (node #{}) at epoch {}",
+                    plan.absorbed_region,
+                    plan.survivor_region.id,
+                    plan.survivor_node,
+                    self.membership.topology_epoch
+                );
+            }
+            PendingMigration::Move(plan) => {
+                self.membership.commit_move(&plan);
+                println!(
+                    "Committed live move -> Region #{} moved to node #{} at epoch {}",
+                    plan.region.id, plan.target_node, self.membership.topology_epoch
+                );
+            }
+        }
+        self.broadcast_topology().await;
     }
 
     async fn primary_region_id(&self) -> RegionId {
@@ -2657,5 +3164,150 @@ mod tests {
         time::sleep(Duration::from_millis(100)).await;
         srv.step_and_broadcast().await;
         assert!(!srv.debug_subscribers.contains_key(&observer_addr));
+    }
+
+    #[tokio::test]
+    async fn live_region_split_merge_and_move_transfer_entities_and_standby_state() {
+        let (mut master, info_m) =
+            spawn_test_node_with_role(10, DEFAULT_REGION_A, NodeRole::Matchmaster).await;
+        let (mut worker_b, info_b) =
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Worker).await;
+        let (mut standby, info_s) = spawn_test_node_with_role(3, 0, NodeRole::Worker).await;
+
+        worker_b.mesh.ensure_connected(info_m.clone()).await;
+        standby.mesh.ensure_connected(info_m.clone()).await;
+        standby.mesh.ensure_connected(info_b.clone()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.mesh.connected_peers().await.len() < 2
+            || worker_b.mesh.connected_peers().await.len() < 2
+            || standby.mesh.connected_peers().await.len() < 2
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while master.membership.standby_nodes() != vec![info_s.node_id]
+            || worker_b.membership.leader_id != Some(info_m.node_id)
+            || standby.membership.leader_id != Some(info_m.node_id)
+        {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut worker_b).await;
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Spawn two tanks in Region #2 (owned by worker_b): one top half, one bottom half.
+        let c_top = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let c_bot = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let t_top = worker_b
+            .world
+            .spawn_tank_at(201, Vec2::new(1500.0, 300.0))
+            .id;
+        let t_bot = worker_b
+            .world
+            .spawn_tank_at(202, Vec2::new(1500.0, 1050.0))
+            .id;
+        worker_b.tank_regions.insert(t_top, DEFAULT_REGION_B);
+        worker_b.tank_regions.insert(t_bot, DEFAULT_REGION_B);
+        worker_b
+            .clients
+            .insert_transferred(c_top.local_addr().unwrap(), t_top, Instant::now());
+        worker_b
+            .clients
+            .insert_transferred(c_bot.local_addr().unwrap(), t_bot, Instant::now());
+        worker_b
+            .world
+            .spawn_transferred_bullet(protocol::BulletTransfer {
+                owner_id: t_bot,
+                pos: Vec2::new(1520.0, 1050.0),
+                vel: Vec2::new(750.0, 0.0),
+                ttl: 1.5,
+            });
+
+        // 1. Live SPLIT Region #2 along Y midpoint (700.0) onto Standby node #3!
+        let split = master
+            .request_split_region(DEFAULT_REGION_B, SplitAxis::Y, None, None)
+            .await
+            .expect("split should succeed");
+        assert_eq!(split.new_region.id, 3);
+        assert_eq!(split.target_node, info_s.node_id);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.membership.topology_epoch < split.next_epoch {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut worker_b).await;
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Top tank stays on worker_b; bottom tank + bullet migrated cleanly to node #3!
+        assert!(worker_b.world.tank(t_top).is_some());
+        assert!(worker_b.world.tank(t_bot).is_none());
+        assert!(standby.world.tank(t_bot).is_some());
+        assert_eq!(standby.world.bullets.len(), 1);
+        assert!(standby.owned_regions.contains(&3));
+        assert!(master.membership.standby_nodes().is_empty());
+
+        // Bottom client received RedirectShard to standby node #3.
+        let mut buf = [0u8; net::RECV_BUF_SIZE];
+        let mut saw_redirect = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !saw_redirect {
+            let (len, _) = time::timeout_at(deadline, c_bot.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if let Ok(Packet::RedirectShard {
+                tank_id,
+                new_udp_addr,
+                region_id,
+            }) = protocol::deserialize_packet(&buf[..len])
+                && tank_id == t_bot
+                && new_udp_addr == info_s.udp_addr
+                && region_id == 3
+            {
+                saw_redirect = true;
+            }
+        }
+
+        // 2. Live MERGE Region #3 back into Region #2 -> tank & bullet return, node #3 -> Standby!
+        let merge = master
+            .request_merge_regions(DEFAULT_REGION_B, 3)
+            .await
+            .expect("merge should succeed");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.membership.topology_epoch < merge.next_epoch {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut worker_b).await;
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(worker_b.world.tank(t_top).is_some());
+        assert!(worker_b.world.tank(t_bot).is_some());
+        assert!(standby.world.tank(t_bot).is_none());
+        assert!(standby.owned_regions.is_empty());
+        assert_eq!(master.membership.standby_nodes(), vec![info_s.node_id]);
+
+        // 3. Live MOVE Region #2 wholesale from worker_b -> standby node #3!
+        let mv = master
+            .request_move_region(DEFAULT_REGION_B, info_s.node_id)
+            .await
+            .expect("move should succeed");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.membership.topology_epoch < mv.next_epoch {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut worker_b).await;
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(standby.world.tank(t_top).is_some());
+        assert!(standby.world.tank(t_bot).is_some());
+        assert!(worker_b.owned_regions.is_empty());
+        assert_eq!(master.membership.standby_nodes(), vec![info_b.node_id]);
     }
 }
