@@ -99,8 +99,29 @@ pub enum DiscoveryPacket {
     Response { nodes: Vec<ClusterNodeInfo> },
 }
 
+/// Maximum character length allowed for player name tags.
+pub const MAX_PLAYER_NAME_LEN: usize = 20;
+
+/// Sanitizes a player display name, trimming whitespace, keeping printable ASCII/alphanumeric
+/// characters, clamping length to [`MAX_PLAYER_NAME_LEN`], and falling back to `Tank-<id>`.
+#[must_use]
+pub fn sanitize_player_name(raw: &str, fallback_id: u32) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_PLAYER_NAME_LEN)
+        .collect();
+    if cleaned.is_empty() {
+        format!("Tank-{fallback_id}")
+    } else {
+        cleaned
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub enum Packet {
+    Join { name: String },
     Input(InputFrame),
     TankSnap(TankSnapshot),
     ServerSnap(ServerSnapshot),
@@ -115,9 +136,11 @@ pub struct InputFrame {
     pub shoot: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, Default)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, Default)]
 pub struct TankSnapshot {
     pub id: u32,
+    pub name: String,
+    pub color_index: u8,
     pub position: Vec2,
     pub rotation: f32,
     pub aim_angle: f32,
@@ -174,6 +197,8 @@ mod tests {
 
         let tank1_snap = TankSnapshot {
             id: 420,
+            name: "Alpha".to_owned(),
+            color_index: 0,
             position: Vec2::new(345.67, 111.222),
             rotation: 0.69,
             aim_angle: 1.25,
@@ -181,14 +206,16 @@ mod tests {
 
         let tank2_snap = TankSnapshot {
             id: 69,
-            position: Vec2::new(2340.344, 12.432),
+            name: "Bravo".to_owned(),
+            color_index: 1,
+            position: Vec2::new(1340.344, 12.432),
             rotation: 0.333,
             aim_angle: -0.5,
         };
 
         let server_snap = ServerSnapshot {
             tick: 1000,
-            tanks: vec![tank1_snap, tank2_snap],
+            tanks: vec![tank1_snap.clone(), tank2_snap.clone()],
             bullets: vec![BulletSnapshot {
                 position: Vec2::new(400.0, 200.0),
             }],
@@ -199,6 +226,9 @@ mod tests {
         };
 
         vec![
+            Packet::Join {
+                name: "Alpha".to_owned(),
+            },
             Packet::Input(frame),
             Packet::TankSnap(tank1_snap),
             Packet::TankSnap(tank2_snap),
@@ -254,5 +284,14 @@ mod tests {
         assert_eq!(SectorId::SectorB.other(), SectorId::SectorA);
         assert_eq!(SectorId::from_x(999.0, 1000.0), SectorId::SectorA);
         assert_eq!(SectorId::from_x(1000.0, 1000.0), SectorId::SectorB);
+    }
+
+    #[test]
+    fn sanitize_player_name_trims_clamps_and_falls_back() {
+        assert_eq!(sanitize_player_name("  Ace  ", 3), "Ace");
+        assert_eq!(sanitize_player_name("   ", 7), "Tank-7");
+        assert_eq!(sanitize_player_name("\n\t", 2), "Tank-2");
+        let long = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        assert_eq!(sanitize_player_name(long, 1).len(), MAX_PLAYER_NAME_LEN);
     }
 }

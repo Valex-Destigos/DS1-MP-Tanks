@@ -2,24 +2,38 @@
 
 use glam::Vec2;
 
-/// Arena dimensions and static obstacle layout constants.
+/// Arena dimensions, sector overlap zone, and symmetric spawn constants.
 pub mod arena {
     use super::*;
 
-    pub const SIZE: Vec2 = Vec2::new(3000.0, 2000.0);
-    pub const BORDER_THICKNESS: f32 = 40.0;
+    /// Sized for balanced 3-4 player engagements across two spatial shards.
+    pub const SIZE: Vec2 = Vec2::new(2000.0, 1400.0);
+    pub const BORDER_THICKNESS: f32 = 36.0;
     pub const GRID_SPACING: f32 = 100.0;
-    pub const SPAWN_POS: Vec2 = Vec2::new(250.0, 250.0);
-    pub const SPAWN_SAFE_RADIUS: f32 = 200.0;
-    pub const ROCK_COUNT: usize = 45;
-    pub const ROCK_RADIUS_RANGE: (f32, f32) = (18.0, 45.0);
-    pub const ROCK_PLACEMENT_ATTEMPTS: usize = 2000;
-    pub const RNG_SEED: u64 = 42;
+
+    /// Logical shard split along the X axis (no physical wall divider).
+    pub const SECTOR_SPLIT_X: f32 = 1000.0;
+    /// Half-width of the seamless ghost-replication & handover overlap zone `Z`.
+    pub const HANDOFF_HALF_WIDTH: f32 = 120.0;
+    pub const HANDOFF_MIN_X: f32 = SECTOR_SPLIT_X - HANDOFF_HALF_WIDTH;
+    pub const HANDOFF_MAX_X: f32 = SECTOR_SPLIT_X + HANDOFF_HALF_WIDTH;
+
+    /// Four balanced symmetric spawn points (2 in Sector A, 2 in Sector B).
+    pub const SPAWN_POINTS: [Vec2; 4] = [
+        Vec2::new(220.0, 260.0),
+        Vec2::new(220.0, 1140.0),
+        Vec2::new(1780.0, 260.0),
+        Vec2::new(1780.0, 1140.0),
+    ];
+
+    /// Primary fallback spawn point (Sector A upper-left).
+    pub const SPAWN_POS: Vec2 = SPAWN_POINTS[0];
+
     pub const COLLISION_SOLVER_ITERATIONS: usize = 3;
     pub const INITIAL_TANK_ID: u32 = 1;
 }
 
-/// Tank movement, geometry, and tread constants.
+/// Tank movement, geometry, palette, and tread constants.
 pub mod tank {
     use super::*;
 
@@ -32,6 +46,9 @@ pub mod tank {
     pub const GEAR_HYSTERESIS: f32 = 0.15;
     pub const INPUT_DEADZONE_SQ: f32 = 1e-4;
     pub const MIN_AIM_DIST_SQ: f32 = 1.0;
+
+    /// Number of distinct visual tank color palettes indexed by `color_index`.
+    pub const COLOR_PALETTE_COUNT: u8 = 8;
 
     pub const HULL_SIZE: Vec2 = Vec2::new(42.0, 26.0);
     pub const TREAD_SIZE: Vec2 = Vec2::new(48.0, 10.0);

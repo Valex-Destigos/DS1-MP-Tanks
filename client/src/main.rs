@@ -17,9 +17,9 @@ use macroquad::prelude::*;
 use simulation::config::arena;
 use std::time::Duration;
 
-fn resolve_server_addr() -> String {
-    if let Some(explicit) = net_cfg::explicit_server_addr() {
-        return explicit;
+fn resolve_server_addr(cfg: &net_cfg::ClientConfig) -> String {
+    if let Some(explicit) = &cfg.server_addr {
+        return explicit.clone();
     }
 
     let mcast = net_cfg::default_multicast_addr();
@@ -64,12 +64,13 @@ fn window_conf() -> Conf {
 
 #[macroquad::main(window_conf)]
 async fn main() {
+    let client_cfg = net_cfg::ClientConfig::from_env();
     let mut state = ClientState::new();
     let mut camera = ViewportCamera::new(arena::SPAWN_POS);
     let mut input = InputSampler::new();
-    let server_addr = resolve_server_addr();
-    let mut network =
-        NetworkClient::connect(&server_addr).expect("Failed to initialize UDP client socket.");
+    let server_addr = resolve_server_addr(&client_cfg);
+    let mut network = NetworkClient::connect(&server_addr, client_cfg.player_name)
+        .expect("Failed to initialize UDP client socket.");
 
     loop {
         let dt = get_frame_time().min(view::MAX_DT);
@@ -80,6 +81,7 @@ async fn main() {
         }
 
         network.poll_packets(&mut state);
+        network.retry_join_if_unassigned(dt, &state);
         network.send_input_if_due(dt, cmd.frame);
 
         state.update_local_aim(cmd.aim_world);

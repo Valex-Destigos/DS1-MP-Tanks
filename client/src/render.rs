@@ -17,10 +17,12 @@ pub fn render_frame(state: &ClientState, camera: &ViewportCamera, aim_world: Vec
     let view = camera.visible_rect();
 
     draw_grid(&view);
+    draw_overlap_zone();
     let drawn_obstacles = draw_obstacles(&state.map, camera);
     draw_bullets_and_impacts(state, camera);
     for tank_state in state.tanks.values() {
-        draw_tank(tank_state);
+        let is_local = state.local_tank_id == Some(tank_state.id);
+        draw_tank(tank_state, is_local);
     }
     draw_crosshair(aim_world);
 
@@ -118,13 +120,57 @@ fn draw_bullets_and_impacts(state: &ClientState, camera: &ViewportCamera) {
     }
 }
 
-fn draw_tank(tank_state: &RenderTank) {
+fn draw_overlap_zone() {
+    let top = arena::BORDER_THICKNESS;
+    let height = arena::SIZE.y - 2.0 * arena::BORDER_THICKNESS;
+    let zone_width = arena::HANDOFF_MAX_X - arena::HANDOFF_MIN_X;
+
+    draw_rectangle(
+        arena::HANDOFF_MIN_X,
+        top,
+        zone_width,
+        height,
+        palette::OVERLAP_ZONE_FILL,
+    );
+
+    draw_dashed_vertical(
+        arena::HANDOFF_MIN_X,
+        top,
+        arena::SIZE.y - arena::BORDER_THICKNESS,
+        palette::OVERLAP_EDGE_LINE,
+    );
+    draw_dashed_vertical(
+        arena::HANDOFF_MAX_X,
+        top,
+        arena::SIZE.y - arena::BORDER_THICKNESS,
+        palette::OVERLAP_EDGE_LINE,
+    );
+    draw_dashed_vertical(
+        arena::SECTOR_SPLIT_X,
+        top,
+        arena::SIZE.y - arena::BORDER_THICKNESS,
+        palette::SECTOR_CENTER_LINE,
+    );
+}
+
+fn draw_dashed_vertical(x: f32, y_start: f32, y_end: f32, color: Color) {
+    let mut y = y_start;
+    while y < y_end {
+        let seg_end = (y + draw::OVERLAP_DASH_LEN).min(y_end);
+        draw_line(x, y, x, seg_end, draw::OVERLAP_LINE_WIDTH, color);
+        y += draw::OVERLAP_DASH_LEN + draw::OVERLAP_DASH_GAP;
+    }
+}
+
+fn draw_tank(tank_state: &RenderTank, is_local: bool) {
     let forward = Vec2::from_angle(tank_state.hull_angle);
     let right = forward.perp();
+    let colors = palette::tank_palette(tank_state.color_index);
 
     draw_tracks(tank_state, forward, right);
-    draw_hull(tank_state, forward);
-    draw_turret(tank_state);
+    draw_hull(tank_state, forward, colors);
+    draw_turret(tank_state, colors);
+    draw_name_tag(tank_state, is_local);
 }
 
 fn draw_tracks(tank_state: &RenderTank, forward: Vec2, right: Vec2) {
@@ -167,7 +213,7 @@ fn draw_tracks(tank_state: &RenderTank, forward: Vec2, right: Vec2) {
     }
 }
 
-fn draw_hull(tank_state: &RenderTank, forward: Vec2) {
+fn draw_hull(tank_state: &RenderTank, forward: Vec2, colors: palette::TankPalette) {
     draw_rectangle_ex(
         tank_state.pos.x,
         tank_state.pos.y,
@@ -176,7 +222,7 @@ fn draw_hull(tank_state: &RenderTank, forward: Vec2) {
         DrawRectangleParams {
             offset: vec2(0.5, 0.5),
             rotation: tank_state.hull_angle,
-            color: palette::HULL_FILL,
+            color: colors.hull,
         },
     );
 
@@ -191,12 +237,12 @@ fn draw_hull(tank_state: &RenderTank, forward: Vec2) {
         DrawRectangleParams {
             offset: vec2(0.5, 0.5),
             rotation: tank_state.hull_angle,
-            color: palette::HULL_FRONT_STRIPE,
+            color: colors.stripe,
         },
     );
 }
 
-fn draw_turret(tank_state: &RenderTank) {
+fn draw_turret(tank_state: &RenderTank, colors: palette::TankPalette) {
     let barrel_end = tank_state.pos + Vec2::from_angle(tank_state.aim_angle) * tank::BARREL_LENGTH;
     draw_line(
         tank_state.pos.x,
@@ -204,13 +250,47 @@ fn draw_turret(tank_state: &RenderTank) {
         barrel_end.x,
         barrel_end.y,
         tank::BARREL_WIDTH,
-        palette::BARREL,
+        colors.barrel,
     );
     draw_circle(
         tank_state.pos.x,
         tank_state.pos.y,
         tank::TURRET_RADIUS,
-        palette::TURRET,
+        colors.turret,
+    );
+}
+
+fn draw_name_tag(tank_state: &RenderTank, is_local: bool) {
+    let label = if tank_state.name.is_empty() {
+        format!("Tank-{}", tank_state.id)
+    } else {
+        tank_state.name.clone()
+    };
+
+    let dims = measure_text(&label, None, draw::NAME_TAG_FONT_SIZE as u16, 1.0);
+    let box_w = dims.width + draw::NAME_TAG_PAD_X * 2.0;
+    let box_h = draw::NAME_TAG_HEIGHT;
+    let box_x = tank_state.pos.x - box_w * 0.5;
+    let box_y = tank_state.pos.y - draw::NAME_TAG_OFFSET_Y - box_h * 0.5;
+
+    draw_rectangle(box_x, box_y, box_w, box_h, palette::NAME_TAG_BG);
+    if is_local {
+        draw_rectangle_lines(
+            box_x,
+            box_y,
+            box_w,
+            box_h,
+            draw::NAME_TAG_BORDER_WIDTH,
+            palette::NAME_TAG_SELF_BORDER,
+        );
+    }
+
+    draw_text(
+        &label,
+        box_x + draw::NAME_TAG_PAD_X,
+        box_y + box_h - 4.0,
+        draw::NAME_TAG_FONT_SIZE,
+        palette::NAME_TAG_TEXT,
     );
 }
 

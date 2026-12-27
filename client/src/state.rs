@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug)]
 pub struct RenderTank {
     pub id: u32,
+    pub name: String,
+    pub color_index: u8,
     pub pos: Vec2,
     pub hull_angle: f32,
     pub aim_angle: f32,
@@ -23,6 +25,8 @@ impl RenderTank {
     fn from_snapshot(snap: TankSnapshot) -> Self {
         Self {
             id: snap.id,
+            name: snap.name,
+            color_index: snap.color_index,
             pos: snap.position,
             hull_angle: snap.rotation,
             aim_angle: snap.aim_angle,
@@ -43,6 +47,8 @@ impl RenderTank {
         self.right_tread_phase = (self.right_tread_phase + forward_travel - rotational_arc)
             .rem_euclid(tank::TREAD_CLEAT_SPACING);
 
+        self.name = snap.name;
+        self.color_index = snap.color_index;
         self.pos = snap.position;
         self.hull_angle = snap.rotation;
         self.aim_angle = snap.aim_angle;
@@ -94,12 +100,15 @@ impl ClientState {
 
         let mut next_tanks = BTreeMap::new();
         for snap in snapshot.tanks {
-            let mut render_tank = self
-                .tanks
-                .remove(&snap.id)
-                .unwrap_or_else(|| RenderTank::from_snapshot(snap));
-            render_tank.apply_pose(snap);
-            next_tanks.insert(snap.id, render_tank);
+            let id = snap.id;
+            let render_tank = match self.tanks.remove(&id) {
+                Some(mut existing) => {
+                    existing.apply_pose(snap);
+                    existing
+                }
+                None => RenderTank::from_snapshot(snap),
+            };
+            next_tanks.insert(id, render_tank);
         }
         self.tanks = next_tanks;
         self.bullets = snapshot.bullets;
@@ -146,6 +155,8 @@ mod tests {
             tick: 5,
             tanks: vec![TankSnapshot {
                 id: 1,
+                name: "Ace".to_owned(),
+                color_index: 2,
                 position: Vec2::new(300.0, 400.0),
                 rotation: 1.0,
                 aim_angle: 1.5,
@@ -159,6 +170,8 @@ mod tests {
         assert_eq!(state.server_tick, Some(5));
         assert_eq!(state.local_tank().unwrap().pos, Vec2::new(300.0, 400.0));
         assert_eq!(state.local_tank().unwrap().aim_angle, 1.5);
+        assert_eq!(state.local_tank().unwrap().name, "Ace");
+        assert_eq!(state.local_tank().unwrap().color_index, 2);
         assert_eq!(state.bullets.len(), 1);
 
         // Older/duplicate tick must be ignored.
@@ -166,6 +179,8 @@ mod tests {
             tick: 4,
             tanks: vec![TankSnapshot {
                 id: 1,
+                name: "Old".to_owned(),
+                color_index: 0,
                 position: Vec2::new(10.0, 10.0),
                 rotation: 0.0,
                 aim_angle: 0.0,

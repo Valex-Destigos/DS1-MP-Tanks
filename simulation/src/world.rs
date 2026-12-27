@@ -4,7 +4,7 @@ use crate::config::{arena, bullet};
 use crate::map::WorldMap;
 use crate::tank::Tank;
 use glam::Vec2;
-use protocol::{BulletSnapshot, ImpactSnapshot, InputFrame, ServerSnapshot};
+use protocol::{BulletSnapshot, ImpactSnapshot, InputFrame, SectorId, ServerSnapshot};
 use std::collections::BTreeMap;
 
 /// Active projectile in flight.
@@ -75,12 +75,37 @@ impl World {
         }
     }
 
-    /// Spawns a new tank at the default spawn point and returns its assigned ID.
+    /// Spawns a new tank cycling across the arena's symmetric spawn points.
     pub fn spawn_tank(&mut self) -> u32 {
         let id = self.next_tank_id;
         self.next_tank_id = self.next_tank_id.wrapping_add(1);
-        self.spawn_tank_at(id, arena::SPAWN_POS);
+        let spawn = arena::SPAWN_POINTS[self.tanks.len() % arena::SPAWN_POINTS.len()];
+        self.spawn_tank_at(id, spawn);
         id
+    }
+
+    /// Spawns a new tank inside `sector`'s designated spawn points.
+    pub fn spawn_tank_in_sector(&mut self, sector: SectorId) -> u32 {
+        let id = self.next_tank_id;
+        self.next_tank_id = self.next_tank_id.wrapping_add(1);
+        let sector_spawns: Vec<Vec2> = arena::SPAWN_POINTS
+            .into_iter()
+            .filter(|p| SectorId::from_x(p.x, arena::SECTOR_SPLIT_X) == sector)
+            .collect();
+        let spawn = if sector_spawns.is_empty() {
+            arena::SPAWN_POS
+        } else {
+            sector_spawns[self.tanks.len() % sector_spawns.len()]
+        };
+        self.spawn_tank_at(id, spawn);
+        id
+    }
+
+    /// Updates a tank's sanitized display name.
+    pub fn set_tank_name(&mut self, id: u32, raw_name: &str) {
+        if let Some(tank) = self.tanks.get_mut(&id) {
+            tank.name = protocol::sanitize_player_name(raw_name, id);
+        }
     }
 
     /// Spawns or replaces a tank with an explicit `id` and `pos`.
@@ -279,5 +304,28 @@ mod tests {
             world.step(1.0 / 30.0);
         }
         assert!(world.bullets.is_empty());
+    }
+
+    #[test]
+    fn spawns_have_distinct_colors_and_sanitized_names() {
+        let mut world = World::new();
+        let ids: Vec<u32> = (0..4).map(|_| world.spawn_tank()).collect();
+        let colors: std::collections::HashSet<u8> = ids
+            .iter()
+            .map(|id| world.tank(*id).unwrap().color_index)
+            .collect();
+        assert_eq!(colors.len(), 4);
+
+        world.set_tank_name(ids[0], "  Valkyrie  ");
+        let snap = world.tank(ids[0]).unwrap().to_snapshot();
+        assert_eq!(snap.name, "Valkyrie");
+
+        world.set_tank_name(ids[1], "   ");
+        assert_eq!(world.tank(ids[1]).unwrap().name, format!("Tank-{}", ids[1]));
+
+        let a_id = world.spawn_tank_in_sector(SectorId::SectorA);
+        let b_id = world.spawn_tank_in_sector(SectorId::SectorB);
+        assert!(world.tank(a_id).unwrap().pos.x < arena::SECTOR_SPLIT_X);
+        assert!(world.tank(b_id).unwrap().pos.x >= arena::SECTOR_SPLIT_X);
     }
 }

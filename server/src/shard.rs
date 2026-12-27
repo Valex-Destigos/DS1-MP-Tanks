@@ -69,9 +69,26 @@ impl ShardServer {
         };
 
         match packet {
+            Packet::Join { name } => self.handle_join(addr, name).await,
             Packet::Input(frame) => self.handle_input(addr, frame).await,
             other => eprintln!("Ignoring unexpected packet from {addr}: {other:?}"),
         }
+    }
+
+    async fn handle_join(&mut self, addr: SocketAddr, name: String) {
+        let now = Instant::now();
+        let world = &mut self.world;
+        let (session, joined) = self
+            .clients
+            .get_or_insert_with(addr, now, || world.spawn_tank());
+
+        let tank_id = session.tank_id;
+        world.set_tank_name(tank_id, &name);
+        if joined {
+            let label = world.tank(tank_id).map_or("?", |t| t.name.as_str());
+            println!("Client {addr} joined as {label} (tank #{tank_id})");
+        }
+        self.send_packet(&Packet::AssignTank(tank_id), addr).await;
     }
 
     async fn handle_input(&mut self, addr: SocketAddr, frame: InputFrame) {

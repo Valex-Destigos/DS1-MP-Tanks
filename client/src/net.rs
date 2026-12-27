@@ -12,11 +12,13 @@ pub struct NetworkClient {
     buf: [u8; net::RECV_BUF_SIZE],
     packet_timer: f32,
     pending_shoot: bool,
+    player_name: String,
+    join_retry_timer: f32,
 }
 
 impl NetworkClient {
     /// Binds an ephemeral UDP socket on any interface and connects it to `server_addr`.
-    pub fn connect(server_addr: &str) -> io::Result<Self> {
+    pub fn connect(server_addr: &str, player_name: String) -> io::Result<Self> {
         let remote = server_addr.to_socket_addrs()?.next().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -34,12 +36,41 @@ impl NetworkClient {
         socket.connect(remote)?;
         println!("Connected UDP client to {remote}");
 
-        Ok(Self {
+        let client = Self {
             socket,
             buf: [0u8; net::RECV_BUF_SIZE],
             packet_timer: 0.0,
             pending_shoot: false,
-        })
+            player_name,
+            join_retry_timer: 0.0,
+        };
+        client.send_join();
+        Ok(client)
+    }
+
+    /// Sends the player's `Join` packet so the server assigns their display name.
+    pub fn send_join(&self) {
+        if self.player_name.is_empty() {
+            return;
+        }
+        let packet = Packet::Join {
+            name: self.player_name.clone(),
+        };
+        if let Ok(bytes) = protocol::serialize_packet(&packet) {
+            let _ = self.socket.send(&bytes);
+        }
+    }
+
+    /// Re-sends `Join` periodically until the server assigns a local tank ID.
+    pub fn retry_join_if_unassigned(&mut self, dt: f32, state: &ClientState) {
+        if state.local_tank_id.is_some() || self.player_name.is_empty() {
+            return;
+        }
+        self.join_retry_timer += dt;
+        if self.join_retry_timer >= 0.5 {
+            self.join_retry_timer = 0.0;
+            self.send_join();
+        }
     }
 
     /// Drains all pending server datagrams and applies them to `state`.
