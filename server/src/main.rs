@@ -10,6 +10,7 @@ use crate::config::{ServerConfig, resolve_advertised_addr};
 use crate::discovery::DiscoveryService;
 use crate::mesh::ShardMeshHandle;
 use crate::shard::ShardServer;
+use matchmaster::NodeIdentity;
 use protocol::ClusterNodeInfo;
 use std::io;
 use std::net::SocketAddr;
@@ -22,6 +23,8 @@ async fn main() -> io::Result<()> {
     let cfg =
         ServerConfig::from_env().map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
 
+    let identity = NodeIdentity::generate();
+
     // Probe the actual bound UDP address early so Discovery and ShardMesh advertise exact ports.
     let placeholder = ClusterNodeInfo {
         node_id: cfg.node_id,
@@ -29,6 +32,7 @@ async fn main() -> io::Result<()> {
         sector: cfg.sector,
         udp_addr: resolve_advertised_addr(cfg.udp_bind_addr, cfg.advertise_ip),
         tcp_addr: resolve_advertised_addr(cfg.tcp_bind_addr, cfg.advertise_ip),
+        verifying_key: identity.verifying_key_bytes(),
     };
     let self_state = Arc::new(RwLock::new(placeholder));
 
@@ -58,6 +62,7 @@ async fn main() -> io::Result<()> {
         directory,
         mesh,
         mesh_rx,
+        identity,
     )
     .await?;
 

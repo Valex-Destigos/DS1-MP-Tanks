@@ -198,6 +198,7 @@ mod tests {
             sector,
             udp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 25000 + node_id as u16)),
             tcp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 26000 + node_id as u16)),
+            verifying_key: [0u8; 32],
         }
     }
 

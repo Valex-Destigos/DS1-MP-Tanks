@@ -15,7 +15,10 @@ use tokio_util::codec::{Framed, LengthDelimitedCodec};
 #[derive(Debug)]
 pub enum MeshEvent {
     PeerConnected(ClusterNodeInfo),
-    Message { from: NodeId, msg: ShardMeshMessage },
+    Message {
+        from: NodeId,
+        msg: Box<ShardMeshMessage>,
+    },
     PeerDisconnected(NodeId),
 }
 
@@ -243,9 +246,10 @@ impl ShardMeshHandle {
             match frame_res {
                 Ok(bytes) => {
                     if let Ok(msg) = protocol::deserialize_mesh_message(&bytes) {
-                        let _ = self
-                            .event_tx
-                            .send(MeshEvent::Message { from: peer_id, msg });
+                        let _ = self.event_tx.send(MeshEvent::Message {
+                            from: peer_id,
+                            msg: Box::new(msg),
+                        });
                     }
                 }
                 Err(_) => break,
