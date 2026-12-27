@@ -14,25 +14,43 @@ pub mod view {
     pub const MAX_DT: f32 = 1.0 / 20.0;
 }
 
-/// UDP client socket and input transmission settings.
+/// UDP client socket, discovery, and input transmission settings.
 pub mod net {
+    use std::net::SocketAddrV4;
+
     pub const BIND_ADDR: &str = "0.0.0.0:0";
     pub const BIND_ADDR_V6: &str = "[::]:0";
     pub const SERVER_ADDR: &str = protocol::DEFAULT_SERVER_ADDR;
     pub const RECV_BUF_SIZE: usize = protocol::MAX_DATAGRAM_BYTES;
 
+    pub const MULTICAST_ADDR: &str = protocol::DEFAULT_MULTICAST_ADDR;
+    pub const MULTICAST_PORT: u16 = protocol::DEFAULT_MULTICAST_PORT;
+    pub const DISCOVERY_TIMEOUT_MS: u64 = 1200;
+    pub const DISCOVERY_RETRY_MS: u64 = 300;
+
     /// Rate at which player input packets are sent to the server.
     pub const PACKET_RATE_HZ: f32 = 30.0;
     pub const PACKET_INTERVAL: f32 = 1.0 / PACKET_RATE_HZ;
 
-    /// Resolves the target shard server address from CLI arg #1 or `SERVER_ADDR`.
+    /// Returns the default IPv4 multicast discovery group address.
+    #[must_use]
+    pub fn default_multicast_addr() -> SocketAddrV4 {
+        SocketAddrV4::new(
+            MULTICAST_ADDR
+                .parse()
+                .expect("default multicast IP must be valid"),
+            MULTICAST_PORT,
+        )
+    }
+
+    /// Resolves an explicit target shard server address from CLI arg #1, if provided.
     ///
     /// A bare host or IPv4 address (e.g. `"203.0.113.10"`) defaults to `protocol::DEFAULT_SERVER_PORT`.
-    pub fn resolve_server_addr() -> String {
-        let raw = std::env::args()
+    #[must_use]
+    pub fn explicit_server_addr() -> Option<String> {
+        std::env::args()
             .nth(1)
-            .unwrap_or_else(|| SERVER_ADDR.to_owned());
-        normalize_server_addr(&raw)
+            .map(|raw| normalize_server_addr(&raw))
     }
 
     pub fn normalize_server_addr(raw: &str) -> String {

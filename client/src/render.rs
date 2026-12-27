@@ -249,7 +249,10 @@ fn draw_hud(state: &ClientState, drawn_obstacles: usize) {
             t.pos.y,
             state.tanks.len()
         ),
-        None => format!("Tank: waiting for server... | Active tanks: {}", state.tanks.len()),
+        None => format!(
+            "Tank: waiting for server... | Active tanks: {}",
+            state.tanks.len()
+        ),
     };
 
     let lines = [

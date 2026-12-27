@@ -34,6 +34,11 @@ impl ShardServer {
         })
     }
 
+    /// Returns the local UDP socket address this shard server is bound to.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
     /// Runs the combined UDP receive + fixed-rate simulation tick loop indefinitely.
     pub async fn run(&mut self) -> io::Result<()> {
         let mut tick_interval = time::interval(Duration::from_secs_f32(net::TICK_DT));

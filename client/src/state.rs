@@ -128,8 +128,7 @@ impl ClientState {
     /// Position the camera should track (falls back to arena spawn before first snapshot).
     #[must_use]
     pub fn focus_pos(&self) -> Vec2 {
-        self.local_tank()
-            .map_or(arena::SPAWN_POS, |tank| tank.pos)
+        self.local_tank().map_or(arena::SPAWN_POS, |tank| tank.pos)
     }
 }
 

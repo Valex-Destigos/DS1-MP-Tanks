@@ -1,6 +1,7 @@
 use glam::Vec2;
 use postcard::Error;
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 
 /// Maximum UDP datagram payload buffer size shared by client and server.
 pub const MAX_DATAGRAM_BYTES: usize = 2048;
@@ -11,8 +12,92 @@ pub const DEFAULT_SERVER_PORT: u16 = 25565;
 /// Default wildcard UDP bind address so the shard server accepts LAN and forwarded WAN traffic.
 pub const DEFAULT_SERVER_BIND_ADDR: &str = "0.0.0.0:25565";
 
-/// Default local shard server UDP endpoint for clients (used before dynamic discovery).
+/// Default local shard server UDP endpoint for clients (used as fallback when discovery fails).
 pub const DEFAULT_SERVER_ADDR: &str = "127.0.0.1:25565";
+
+/// Default TCP port for inter-server ShardMesh connections.
+pub const DEFAULT_TCP_PORT: u16 = 26565;
+
+/// Default wildcard TCP bind address for inter-server ShardMesh traffic.
+pub const DEFAULT_TCP_BIND_ADDR: &str = "0.0.0.0:26565";
+
+/// Default IPv4 multicast group used for dynamic server and client discovery.
+pub const DEFAULT_MULTICAST_ADDR: &str = "239.255.0.1";
+
+/// Default UDP multicast port for dynamic discovery.
+pub const DEFAULT_MULTICAST_PORT: u16 = 9000;
+
+/// Globally unique numeric identifier for a cluster server node (used for Bully priority).
+pub type NodeId = u64;
+
+/// Logical spatial partition of the arena owned by a shard worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
+pub enum SectorId {
+    SectorA,
+    SectorB,
+}
+
+impl SectorId {
+    /// Returns the neighboring sector across the split boundary.
+    #[must_use]
+    pub const fn other(self) -> Self {
+        match self {
+            Self::SectorA => Self::SectorB,
+            Self::SectorB => Self::SectorA,
+        }
+    }
+
+    /// Returns a compact human-readable label for logs and HUD display.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SectorA => "A",
+            Self::SectorB => "B",
+        }
+    }
+
+    /// Maps an X coordinate to the owning sector relative to `split_x`.
+    #[must_use]
+    pub fn from_x(x: f32, split_x: f32) -> Self {
+        if x < split_x {
+            Self::SectorA
+        } else {
+            Self::SectorB
+        }
+    }
+}
+
+/// Active coordination role played by a cluster node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum NodeRole {
+    Worker,
+    Matchmaster,
+}
+
+/// Advertised endpoint and identity metadata for a discovered cluster server.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ClusterNodeInfo {
+    pub node_id: NodeId,
+    pub role: NodeRole,
+    pub sector: SectorId,
+    pub udp_addr: SocketAddr,
+    pub tcp_addr: SocketAddr,
+}
+
+/// Identifies who originated a multicast discovery probe.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum DiscoveryRequester {
+    Client,
+    Server(ClusterNodeInfo),
+}
+
+/// Wire messages exchanged over UDP multicast (or unicast reply) for dynamic discovery.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum DiscoveryPacket {
+    Announce(ClusterNodeInfo),
+    Probe { requester: DiscoveryRequester },
+    Response { nodes: Vec<ClusterNodeInfo> },
+}
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub enum Packet {
@@ -62,6 +147,16 @@ pub fn serialize_packet(packet: &Packet) -> Result<Vec<u8>, Error> {
 }
 
 pub fn deserialize_packet(bytes: &[u8]) -> Result<Packet, Error> {
+    postcard::from_bytes(bytes)
+}
+
+/// Serializes a [`DiscoveryPacket`] for UDP multicast or unicast transport.
+pub fn serialize_discovery(packet: &DiscoveryPacket) -> Result<Vec<u8>, Error> {
+    postcard::to_allocvec(packet)
+}
+
+/// Deserializes a [`DiscoveryPacket`] received over UDP.
+pub fn deserialize_discovery(bytes: &[u8]) -> Result<DiscoveryPacket, Error> {
     postcard::from_bytes(bytes)
 }
 
@@ -124,5 +219,40 @@ mod tests {
 
             assert_eq!(packet, roundtrip_packet);
         }
+    }
+
+    #[test]
+    fn test_discovery_serde_and_sector_helpers() {
+        let node = ClusterNodeInfo {
+            node_id: 7,
+            role: NodeRole::Matchmaster,
+            sector: SectorId::SectorA,
+            udp_addr: "192.168.1.10:25565".parse().unwrap(),
+            tcp_addr: "192.168.1.10:26565".parse().unwrap(),
+        };
+
+        let packets = vec![
+            DiscoveryPacket::Announce(node.clone()),
+            DiscoveryPacket::Probe {
+                requester: DiscoveryRequester::Client,
+            },
+            DiscoveryPacket::Probe {
+                requester: DiscoveryRequester::Server(node.clone()),
+            },
+            DiscoveryPacket::Response {
+                nodes: vec![node.clone()],
+            },
+        ];
+
+        for pkt in packets {
+            let bytes = serialize_discovery(&pkt).expect("discovery serialize failed");
+            let decoded = deserialize_discovery(&bytes).expect("discovery deserialize failed");
+            assert_eq!(pkt, decoded);
+        }
+
+        assert_eq!(SectorId::SectorA.other(), SectorId::SectorB);
+        assert_eq!(SectorId::SectorB.other(), SectorId::SectorA);
+        assert_eq!(SectorId::from_x(999.0, 1000.0), SectorId::SectorA);
+        assert_eq!(SectorId::from_x(1000.0, 1000.0), SectorId::SectorB);
     }
 }
