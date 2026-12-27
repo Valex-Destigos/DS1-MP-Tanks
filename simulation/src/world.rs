@@ -84,6 +84,8 @@ pub struct World {
     inputs: BTreeMap<u32, InputFrame>,
     /// Non-authoritative ghost tanks mirrored from neighbor shards inside overlap zone `Z`.
     ghost_tanks: BTreeMap<u32, (Tank, Option<InputFrame>)>,
+    /// Non-authoritative ghost bullets mirrored from neighbor shards inside overlap zone `Z`.
+    ghost_bullets: Vec<Bullet>,
     pub bullets: Vec<Bullet>,
     pub impacts: Vec<Impact>,
     pub powerups: BTreeMap<u32, (Vec2, PowerUpKind)>,
@@ -120,6 +122,7 @@ impl World {
             tanks: BTreeMap::new(),
             inputs: BTreeMap::new(),
             ghost_tanks: BTreeMap::new(),
+            ghost_bullets: Vec::new(),
             bullets: Vec::new(),
             impacts: Vec::new(),
             powerups: BTreeMap::new(),
@@ -353,6 +356,36 @@ impl World {
         self.bullets.iter().map(Bullet::to_transfer).collect()
     }
 
+    /// Returns mirrored ghost bullets received from a neighbor shard.
+    #[must_use]
+    pub fn ghost_bullets(&self) -> &[Bullet] {
+        &self.ghost_bullets
+    }
+
+    /// Replaces mirrored ghost bullets with the neighbor shard's overlap-zone bullets.
+    pub fn sync_ghost_bullets(&mut self, bullets: &[BulletTransfer]) {
+        self.ghost_bullets.clear();
+        for &transfer in bullets {
+            self.ghost_bullets.push(Bullet::from_transfer(transfer));
+        }
+    }
+
+    /// Adds a temporary ghost bullet (used when forwarding a bullet across the split inside `Z`
+    /// so it does not blink for a tick before the neighbor's next `GhostSync` arrives).
+    pub fn add_ghost_bullet(&mut self, transfer: BulletTransfer) {
+        self.ghost_bullets.push(Bullet::from_transfer(transfer));
+    }
+
+    /// Collects transfer states for all authoritative bullets currently inside overlap zone `Z`.
+    #[must_use]
+    pub fn bullets_in_overlap_zone(&self) -> Vec<BulletTransfer> {
+        self.bullets
+            .iter()
+            .filter(|b| sector::is_in_overlap_zone(b.pos.x))
+            .map(Bullet::to_transfer)
+            .collect()
+    }
+
     /// Stores the latest accepted input for tank `id` to be applied on the next [`World::step`].
     pub fn set_input(&mut self, id: u32, input: InputFrame) {
         self.inputs.insert(id, input);
@@ -496,7 +529,12 @@ impl World {
         ServerSnapshot {
             tick: self.tick,
             tanks: merged.into_values().collect(),
-            bullets: self.bullets.iter().map(Bullet::to_snapshot).collect(),
+            bullets: self
+                .bullets
+                .iter()
+                .chain(self.ghost_bullets.iter())
+                .map(Bullet::to_snapshot)
+                .collect(),
             impacts: self.impacts.iter().map(Impact::to_snapshot).collect(),
             powerups: self
                 .powerups
@@ -551,6 +589,24 @@ impl World {
                         }
                         return false;
                     }
+                }
+            }
+            true
+        });
+
+        // Advance mirrored ghost bullets smoothly between TCP syncs without applying damage.
+        self.ghost_bullets.retain_mut(|b| {
+            b.ttl -= dt;
+            if b.ttl <= 0.0 {
+                return false;
+            }
+            let travel = b.vel * dt;
+            let steps = (travel.length() / bullet::RADIUS).ceil().max(1.0) as usize;
+            let step_vec = travel / steps as f32;
+            for _ in 0..steps {
+                b.pos += step_vec;
+                if map.intersects_circle(b.pos, bullet::RADIUS) {
+                    return false;
                 }
             }
             true
@@ -808,5 +864,40 @@ mod tests {
             }
             other => panic!("expected PowerUpSpawned, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn ghost_bullets_in_overlap_zone_merge_into_snapshot_and_advance_without_damage() {
+        let mut world = World::new();
+        let target_id = world.spawn_tank_at(1, vec2(960.0, 700.0)).id;
+        world.bullets.push(Bullet {
+            owner_id: 2,
+            pos: vec2(950.0, 500.0),
+            vel: vec2(750.0, 0.0),
+            ttl: 1.0,
+        });
+        world.bullets.push(Bullet {
+            owner_id: 2,
+            pos: vec2(300.0, 500.0),
+            vel: vec2(750.0, 0.0),
+            ttl: 1.0,
+        });
+
+        let overlap = world.bullets_in_overlap_zone();
+        assert_eq!(overlap.len(), 1);
+        assert_eq!(overlap[0].pos, vec2(950.0, 500.0));
+
+        // Ghost bullet aimed straight at tank #1 moves and appears in snapshot without damaging.
+        world.sync_ghost_bullets(&[BulletTransfer {
+            owner_id: 99,
+            pos: vec2(920.0, 700.0),
+            vel: vec2(750.0, 0.0),
+            ttl: 1.0,
+        }]);
+        assert_eq!(world.snapshot().bullets.len(), 3);
+
+        world.step(1.0 / 30.0);
+        assert_eq!(world.tank(target_id).unwrap().hp, tank::MAX_HP);
+        assert!(world.ghost_bullets()[0].pos.x > 920.0);
     }
 }

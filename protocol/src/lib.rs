@@ -251,6 +251,7 @@ pub enum ShardMeshMessage {
     GhostSync {
         source_sector: SectorId,
         ghosts: Vec<TankTransferState>,
+        ghost_bullets: Vec<BulletTransfer>,
     },
     HandoffTransfer {
         tank: TankTransferState,
@@ -669,6 +670,12 @@ mod tests {
             ShardMeshMessage::GhostSync {
                 source_sector: SectorId::SectorA,
                 ghosts: vec![transfer.clone()],
+                ghost_bullets: vec![BulletTransfer {
+                    owner_id: 99,
+                    pos: Vec2::new(980.0, 500.0),
+                    vel: Vec2::new(750.0, 0.0),
+                    ttl: 1.2,
+                }],
             },
             ShardMeshMessage::HandoffTransfer {
                 tank: transfer,

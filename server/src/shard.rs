@@ -640,9 +640,11 @@ impl ShardServer {
             ShardMeshMessage::GhostSync {
                 source_sector,
                 ghosts,
+                ghost_bullets,
             } => {
                 if !self.owned_sectors.contains(&source_sector) {
                     self.world.sync_ghosts(&ghosts);
+                    self.world.sync_ghost_bullets(&ghost_bullets);
                 }
             }
             ShardMeshMessage::HandoffTransfer {
@@ -1104,6 +1106,7 @@ impl ShardServer {
             || self.world.tanks().next().is_some()
             || self.world.ghost_tanks().next().is_some()
             || !self.world.bullets.is_empty()
+            || !self.world.ghost_bullets().is_empty()
             || self.world.has_pending_powerup_respawns();
 
         if !has_activity {
@@ -1116,8 +1119,8 @@ impl ShardServer {
             .step_with_spawner(net::TICK_DT, can_emit_respawns);
 
         self.propose_pending_events().await;
-        self.process_overlap_and_handoffs(now).await;
         self.forward_crossing_bullets().await;
+        self.process_overlap_and_handoffs(now).await;
 
         if self.clients.is_empty() {
             return;
@@ -1191,11 +1194,15 @@ impl ShardServer {
                 }
             }
 
-            // Send ghost state while any tank is in Z, plus one empty sync to clear removed ghosts.
+            let ghost_bullets_to_sync = self.world.bullets_in_overlap_zone();
+
+            // Send ghost state while any tank or bullet is in Z, plus one empty sync to clear.
+            let has_overlap_entities =
+                !ghosts_to_sync.is_empty() || !ghost_bullets_to_sync.is_empty();
             let should_send_ghosts =
-                !ghosts_to_sync.is_empty() || self.had_ghosts_in_overlap.contains(&owned_sector);
+                has_overlap_entities || self.had_ghosts_in_overlap.contains(&owned_sector);
             if should_send_ghosts {
-                if ghosts_to_sync.is_empty() {
+                if !has_overlap_entities {
                     self.had_ghosts_in_overlap.remove(&owned_sector);
                 } else {
                     self.had_ghosts_in_overlap.insert(owned_sector);
@@ -1203,6 +1210,7 @@ impl ShardServer {
                 let msg = ShardMeshMessage::GhostSync {
                     source_sector: owned_sector,
                     ghosts: ghosts_to_sync,
+                    ghost_bullets: ghost_bullets_to_sync,
                 };
                 let _ = self.mesh.send_to_node(neighbor.node_id, msg).await;
             }
@@ -1267,6 +1275,9 @@ impl ShardServer {
         let peers = self.mesh.connected_peers().await;
         for bullet in forwarded {
             let target_sector = sector::sector_for_x(bullet.pos.x);
+            if sector::is_in_overlap_zone(bullet.pos.x) {
+                self.world.add_ghost_bullet(bullet);
+            }
             if let Some(peer) = peers.iter().find(|p| p.sector == target_sector) {
                 let _ = self
                     .mesh
@@ -1939,5 +1950,77 @@ mod tests {
         assert_eq!(w2.world.powerups.get(&1), master.world.powerups.get(&1));
         let respawned_pos = w1.world.powerups[&1].0;
         assert!(w1.world.map.is_tank_reachable(respawned_pos));
+    }
+
+    #[tokio::test]
+    async fn bullet_replicates_as_ghost_across_crossover_zone_and_transfers() {
+        let (mut srv_a, _info_a) = spawn_test_node(1, SectorId::SectorA).await;
+        let (mut srv_b, info_b) = spawn_test_node(2, SectorId::SectorB).await;
+
+        srv_a.mesh.ensure_connected(info_b.clone()).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while srv_a.mesh.connected_peers().await.is_empty()
+            || srv_b.mesh.connected_peers().await.is_empty()
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        drain_mesh(&mut srv_a).await;
+        drain_mesh(&mut srv_b).await;
+
+        // 1. Bullet in Sector A inside crossover zone Z (x = 950) replicates as ghost to Sector B.
+        srv_a
+            .world
+            .spawn_transferred_bullet(protocol::BulletTransfer {
+                owner_id: 1,
+                pos: Vec2::new(950.0, 700.0),
+                vel: Vec2::new(750.0, 0.0),
+                ttl: 2.0,
+            });
+        srv_a.forward_crossing_bullets().await;
+        srv_a.process_overlap_and_handoffs(Instant::now()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while srv_b.world.ghost_bullets().is_empty() {
+            drain_mesh(&mut srv_b).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(srv_b.world.snapshot().bullets.len(), 1);
+
+        // 2. Bullet crosses split line (x = 1010) -> transfers to B and stays visible on A as ghost!
+        srv_a.world.bullets[0].pos.x = 1010.0;
+        srv_a.forward_crossing_bullets().await;
+        srv_a.process_overlap_and_handoffs(Instant::now()).await;
+        assert!(srv_a.world.bullets.is_empty());
+        assert_eq!(srv_a.world.ghost_bullets().len(), 1);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while srv_b.world.bullets.is_empty() {
+            drain_mesh(&mut srv_b).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        srv_b.process_overlap_and_handoffs(Instant::now()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while srv_a.world.ghost_bullets().is_empty() {
+            drain_mesh(&mut srv_a).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(srv_a.world.snapshot().bullets.len(), 1);
+
+        // 3. Bullet exits crossover zone into Sector B (x = HANDOFF_MAX_X + 20) -> ghost cleared on A!
+        srv_b.world.bullets[0].pos.x = simulation::config::arena::HANDOFF_MAX_X + 20.0;
+        srv_b.process_overlap_and_handoffs(Instant::now()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !srv_a.world.ghost_bullets().is_empty() {
+            drain_mesh(&mut srv_a).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(srv_a.world.snapshot().bullets.is_empty());
     }
 }
