@@ -126,25 +126,22 @@ impl NetworkClient {
                     state.apply_snapshot(snapshot);
                 }
             }
-            Packet::AssignTank { tank_id, sector } => {
+            Packet::AssignTank { tank_id, region_id } => {
                 if src == self.server_addr {
-                    state.assign_local_tank(tank_id, sector);
+                    state.assign_local_tank(tank_id, region_id);
                 }
             }
             Packet::RedirectShard {
                 tank_id,
                 new_udp_addr,
-                sector,
+                region_id,
             } => {
-                if self.server_addr == new_udp_addr && state.current_sector == Some(sector) {
+                if self.server_addr == new_udp_addr && state.current_region == Some(region_id) {
                     return;
                 }
-                println!(
-                    "Redirected tank #{tank_id} to Sector {} at {new_udp_addr}",
-                    sector.as_str()
-                );
+                println!("Redirected tank #{tank_id} to Region #{region_id} at {new_udp_addr}");
                 self.server_addr = new_udp_addr;
-                state.on_shard_redirect(sector);
+                state.on_shard_redirect(region_id);
                 if tank_id == 0 {
                     self.send_join();
                 } else {

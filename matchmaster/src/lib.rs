@@ -18,4 +18,4 @@ pub use byzantine::{ByzantineDetector, NodeIdentity};
 pub use checkpoint::CheckpointStore;
 pub use health::HeartbeatTracker;
 pub use sequencer::{EventHoldbackQueue, HoldbackResult, TotalOrderSequencer};
-pub use topology::{ClusterMembership, SectorAssignment};
+pub use topology::ClusterMembership;

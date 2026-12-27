@@ -147,7 +147,7 @@ pub struct ClientState {
     pub scores: Vec<(u32, u32)>,
     pub local_tank_id: Option<u32>,
     pub server_tick: Option<u64>,
-    pub current_sector: Option<protocol::SectorId>,
+    pub current_region: Option<protocol::RegionId>,
     interp_elapsed: f32,
     interp_duration: f32,
     extrapolate_until_snap: bool,
@@ -171,17 +171,17 @@ impl ClientState {
             scores: Vec::new(),
             local_tank_id: None,
             server_tick: None,
-            current_sector: None,
+            current_region: None,
             interp_elapsed: 0.0,
             interp_duration: view::SERVER_TICK_DT,
             extrapolate_until_snap: false,
         }
     }
 
-    /// Records the server-assigned tank ID and owning sector for this client.
-    pub fn assign_local_tank(&mut self, id: u32, sector: protocol::SectorId) {
+    /// Records the server-assigned tank ID and owning region for this client.
+    pub fn assign_local_tank(&mut self, id: u32, region_id: protocol::RegionId) {
         self.local_tank_id = Some(id);
-        self.current_sector = Some(sector);
+        self.current_region = Some(region_id);
     }
 
     /// Reconciles the local mirror against an authoritative server snapshot.
@@ -254,9 +254,9 @@ impl ClientState {
 
     /// Resets per-shard tick state when redirected to a new shard worker without rewinding
     /// the active interpolation segment.
-    pub fn on_shard_redirect(&mut self, sector: protocol::SectorId) {
+    pub fn on_shard_redirect(&mut self, region_id: protocol::RegionId) {
         self.server_tick = None;
-        self.current_sector = Some(sector);
+        self.current_region = Some(region_id);
         self.extrapolate_until_snap = true;
     }
 
@@ -319,8 +319,8 @@ mod tests {
     #[test]
     fn apply_snapshot_updates_and_drops_stale_ticks() {
         let mut state = ClientState::new();
-        state.assign_local_tank(1, protocol::SectorId::SectorA);
-        assert_eq!(state.current_sector, Some(protocol::SectorId::SectorA));
+        state.assign_local_tank(1, protocol::DEFAULT_REGION_A);
+        assert_eq!(state.current_region, Some(protocol::DEFAULT_REGION_A));
 
         state.apply_snapshot(snapshot_with_tank(
             5,
@@ -357,7 +357,7 @@ mod tests {
     #[test]
     fn tank_interpolates_smoothly_and_wraps_shortest_angle() {
         let mut state = ClientState::new();
-        state.assign_local_tank(1, protocol::SectorId::SectorA);
+        state.assign_local_tank(1, protocol::DEFAULT_REGION_A);
 
         state.apply_snapshot(snapshot_with_tank(
             1,
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn large_teleport_snaps_immediately_without_lerping() {
         let mut state = ClientState::new();
-        state.assign_local_tank(1, protocol::SectorId::SectorA);
+        state.assign_local_tank(1, protocol::DEFAULT_REGION_A);
 
         state.apply_snapshot(snapshot_with_tank(
             1,
@@ -435,7 +435,7 @@ mod tests {
     #[test]
     fn shard_redirect_does_not_rewind_and_extrapolates_smoothly() {
         let mut state = ClientState::new();
-        state.assign_local_tank(1, protocol::SectorId::SectorA);
+        state.assign_local_tank(1, protocol::DEFAULT_REGION_A);
 
         state.apply_snapshot(snapshot_with_tank(
             10,
@@ -457,7 +457,7 @@ mod tests {
         assert!(before_redirect_x > 1204.0);
 
         // Redirect must not rewind interpolation back to prev_pos.
-        state.on_shard_redirect(protocol::SectorId::SectorB);
+        state.on_shard_redirect(protocol::DEFAULT_REGION_B);
         state.interpolate(view::SERVER_TICK_DT * 0.1);
         let after_redirect_x = state.local_tank().unwrap().pos.x;
         assert!(after_redirect_x >= before_redirect_x);

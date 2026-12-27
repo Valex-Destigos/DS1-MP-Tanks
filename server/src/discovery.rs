@@ -158,14 +158,11 @@ impl DiscoveryService {
         let mut dir = self.directory.write().await;
         let is_new = !dir.contains_key(&info.node_id);
         let node_id = info.node_id;
-        let sector = info.sector;
+        let region_id = info.initial_region;
         let udp_addr = info.udp_addr;
         dir.insert(node_id, info);
         if is_new {
-            println!(
-                "Discovered peer node #{node_id} (sector {}, udp {udp_addr})",
-                sector.as_str()
-            );
+            println!("Discovered peer node #{node_id} (region #{region_id}, udp {udp_addr})");
         }
     }
 
@@ -191,14 +188,14 @@ impl DiscoveryService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::SectorId;
+    use protocol::{DEFAULT_REGION_A, DEFAULT_REGION_B, RegionId};
     use std::net::Ipv4Addr;
 
-    fn sample_node(node_id: NodeId, sector: SectorId, udp_port: u16) -> ClusterNodeInfo {
+    fn sample_node(node_id: NodeId, initial_region: RegionId, udp_port: u16) -> ClusterNodeInfo {
         ClusterNodeInfo {
             node_id,
             role: NodeRole::Worker,
-            sector,
+            initial_region,
             udp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port)),
             tcp_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port + 1000)),
             verifying_key: [0u8; 32],
@@ -218,9 +215,9 @@ mod tests {
     async fn two_servers_discover_each_other_via_multicast() {
         let mcast: SocketAddrV4 = "239.255.0.1:19502".parse().unwrap();
         let (svc_a, dir_a, _) =
-            DiscoveryService::bind(mcast, sample_node(1, SectorId::SectorA, 21001)).unwrap();
+            DiscoveryService::bind(mcast, sample_node(1, DEFAULT_REGION_A, 21001)).unwrap();
         let (svc_b, dir_b, _) =
-            DiscoveryService::bind(mcast, sample_node(2, SectorId::SectorB, 21002)).unwrap();
+            DiscoveryService::bind(mcast, sample_node(2, DEFAULT_REGION_B, 21002)).unwrap();
 
         let task_a = tokio::spawn(svc_a.run());
         let task_b = tokio::spawn(svc_b.run());
@@ -246,7 +243,7 @@ mod tests {
     #[tokio::test]
     async fn client_probe_discovers_active_server_endpoint() {
         let mcast: SocketAddrV4 = "239.255.0.1:19503".parse().unwrap();
-        let expected = sample_node(10, SectorId::SectorA, 21010);
+        let expected = sample_node(10, DEFAULT_REGION_A, 21010);
         let (svc, _, _) = DiscoveryService::bind(mcast, expected.clone()).unwrap();
         let server_task = tokio::spawn(svc.run());
 
