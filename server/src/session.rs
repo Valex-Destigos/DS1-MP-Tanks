@@ -94,6 +94,27 @@ impl ClientRegistry {
         expired
     }
 
+    /// Looks up the session associated with `tank_id`, if present.
+    #[must_use]
+    pub fn addr_for_tank(&self, tank_id: u32) -> Option<SocketAddr> {
+        self.sessions
+            .iter()
+            .find(|(_, s)| s.tank_id == tank_id)
+            .map(|(&addr, _)| addr)
+    }
+
+    /// Removes a client session by its `tank_id`, returning its UDP address if present.
+    pub fn remove_by_tank_id(&mut self, tank_id: u32) -> Option<SocketAddr> {
+        let addr = self.addr_for_tank(tank_id)?;
+        self.sessions.remove(&addr);
+        Some(addr)
+    }
+
+    /// Registers a client session for a tank transferred in from another shard or checkpoint.
+    pub fn insert_transferred(&mut self, addr: SocketAddr, tank_id: u32, now: Instant) {
+        self.sessions.insert(addr, ClientSession::new(tank_id, now));
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (SocketAddr, &ClientSession)> {
         self.sessions.iter().map(|(&addr, s)| (addr, s))
     }

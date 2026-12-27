@@ -63,6 +63,7 @@ pub struct ClientState {
     pub impacts: Vec<ImpactSnapshot>,
     pub local_tank_id: Option<u32>,
     pub server_tick: Option<u64>,
+    pub current_sector: Option<protocol::SectorId>,
 }
 
 impl Default for ClientState {
@@ -81,6 +82,7 @@ impl ClientState {
             impacts: Vec::new(),
             local_tank_id: None,
             server_tick: None,
+            current_sector: None,
         }
     }
 
@@ -113,6 +115,12 @@ impl ClientState {
         self.tanks = next_tanks;
         self.bullets = snapshot.bullets;
         self.impacts = snapshot.impacts;
+    }
+
+    /// Resets per-shard tick state when redirected to a new shard worker.
+    pub fn on_shard_redirect(&mut self, sector: protocol::SectorId) {
+        self.server_tick = None;
+        self.current_sector = Some(sector);
     }
 
     /// Updates purely cosmetic turret aiming for the local player's tank.

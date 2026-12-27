@@ -4,8 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+futures-util.workspace = true
 matchmaster.workspace = true
 protocol.workspace = true
 simulation.workspace = true
 socket2.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+glam.workspace = true

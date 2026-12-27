@@ -5,7 +5,7 @@ use crate::map::WorldMap;
 use crate::physics::shortest_angle_diff;
 use crate::world::Bullet;
 use glam::Vec2;
-use protocol::TankSnapshot;
+use protocol::{InputFrame, TankSnapshot, TankTransferState};
 use std::f32::consts::TAU;
 
 /// Authoritative tank entity using non-holonomic bidirectional tread kinematics.
@@ -86,6 +86,43 @@ impl Tank {
             position: self.pos,
             rotation: self.hull_angle,
             aim_angle: self.aim_angle,
+        }
+    }
+
+    /// Exports the full kinematic and firing state for ghost replication or shard handoff.
+    #[must_use]
+    pub fn to_transfer_state(&self, last_input: Option<InputFrame>) -> TankTransferState {
+        TankTransferState {
+            id: self.id,
+            name: self.name.clone(),
+            color_index: self.color_index,
+            pos: self.pos,
+            hull_angle: self.hull_angle,
+            aim_angle: self.aim_angle,
+            linear_speed: self.linear_speed,
+            reversing: self.reversing,
+            left_tread_phase: self.left_tread_phase,
+            right_tread_phase: self.right_tread_phase,
+            fire_cooldown: self.fire_cooldown,
+            last_input,
+        }
+    }
+
+    /// Reconstructs a [`Tank`] from a replicated or handed-off [`TankTransferState`].
+    #[must_use]
+    pub fn from_transfer_state(state: &TankTransferState) -> Self {
+        Self {
+            id: state.id,
+            name: state.name.clone(),
+            color_index: state.color_index,
+            pos: state.pos,
+            hull_angle: state.hull_angle,
+            aim_angle: state.aim_angle,
+            linear_speed: state.linear_speed,
+            reversing: state.reversing,
+            left_tread_phase: state.left_tread_phase,
+            right_tread_phase: state.right_tread_phase,
+            fire_cooldown: state.fire_cooldown,
         }
     }
 

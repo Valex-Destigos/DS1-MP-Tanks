@@ -121,11 +121,69 @@ pub fn sanitize_player_name(raw: &str, fallback_id: u32) -> String {
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub enum Packet {
-    Join { name: String },
+    Join {
+        name: String,
+    },
     Input(InputFrame),
     TankSnap(TankSnapshot),
     ServerSnap(ServerSnapshot),
     AssignTank(u32),
+    RedirectShard {
+        tank_id: u32,
+        new_udp_addr: SocketAddr,
+        sector: SectorId,
+    },
+    ResumeTank {
+        tank_id: u32,
+        name: String,
+    },
+}
+
+/// Complete authoritative state of a tank for ghost replication and shard handoff.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct TankTransferState {
+    pub id: u32,
+    pub name: String,
+    pub color_index: u8,
+    pub pos: Vec2,
+    pub hull_angle: f32,
+    pub aim_angle: f32,
+    pub linear_speed: f32,
+    pub reversing: bool,
+    pub left_tread_phase: f32,
+    pub right_tread_phase: f32,
+    pub fire_cooldown: f32,
+    pub last_input: Option<InputFrame>,
+}
+
+/// Projectile state transferred when a bullet crosses a shard boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct BulletTransfer {
+    pub owner_id: u32,
+    pub pos: Vec2,
+    pub vel: Vec2,
+    pub ttl: f32,
+}
+
+/// Control and replication messages exchanged over length-prefixed TCP ShardMesh streams.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub enum ShardMeshMessage {
+    Hello(ClusterNodeInfo),
+    GhostSync {
+        source_sector: SectorId,
+        ghosts: Vec<TankTransferState>,
+    },
+    HandoffTransfer {
+        tank: TankTransferState,
+        client_udp_addr: SocketAddr,
+        target_sector: SectorId,
+    },
+    HandoffAck {
+        tank_id: u32,
+        target_sector: SectorId,
+        target_udp_addr: SocketAddr,
+    },
+    BulletTransfer(BulletTransfer),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -180,6 +238,16 @@ pub fn serialize_discovery(packet: &DiscoveryPacket) -> Result<Vec<u8>, Error> {
 
 /// Deserializes a [`DiscoveryPacket`] received over UDP.
 pub fn deserialize_discovery(bytes: &[u8]) -> Result<DiscoveryPacket, Error> {
+    postcard::from_bytes(bytes)
+}
+
+/// Serializes a [`ShardMeshMessage`] for length-prefixed TCP framing.
+pub fn serialize_mesh_message(msg: &ShardMeshMessage) -> Result<Vec<u8>, Error> {
+    postcard::to_allocvec(msg)
+}
+
+/// Deserializes a [`ShardMeshMessage`] received over TCP.
+pub fn deserialize_mesh_message(bytes: &[u8]) -> Result<ShardMeshMessage, Error> {
     postcard::from_bytes(bytes)
 }
 
@@ -293,5 +361,80 @@ mod tests {
         assert_eq!(sanitize_player_name("\n\t", 2), "Tank-2");
         let long = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
         assert_eq!(sanitize_player_name(long, 1).len(), MAX_PLAYER_NAME_LEN);
+    }
+
+    #[test]
+    fn test_mesh_message_and_redirect_serde() {
+        let addr: SocketAddr = "127.0.0.1:25566".parse().unwrap();
+        let redirect = Packet::RedirectShard {
+            tank_id: 99,
+            new_udp_addr: addr,
+            sector: SectorId::SectorB,
+        };
+        let bytes = serialize_packet(&redirect).unwrap();
+        assert_eq!(deserialize_packet(&bytes).unwrap(), redirect);
+
+        let resume = Packet::ResumeTank {
+            tank_id: 99,
+            name: "Valkyrie".to_owned(),
+        };
+        let bytes = serialize_packet(&resume).unwrap();
+        assert_eq!(deserialize_packet(&bytes).unwrap(), resume);
+
+        let transfer = TankTransferState {
+            id: 99,
+            name: "Valkyrie".to_owned(),
+            color_index: 3,
+            pos: Vec2::new(1125.0, 700.0),
+            hull_angle: 0.25,
+            aim_angle: 0.5,
+            linear_speed: 200.0,
+            reversing: false,
+            left_tread_phase: 1.0,
+            right_tread_phase: 2.0,
+            fire_cooldown: 0.1,
+            last_input: Some(InputFrame {
+                seq: 12,
+                move_dir: Vec2::X,
+                aim_world: Vec2::new(1300.0, 700.0),
+                shoot: false,
+            }),
+        };
+
+        let messages = vec![
+            ShardMeshMessage::Hello(ClusterNodeInfo {
+                node_id: 1,
+                role: NodeRole::Worker,
+                sector: SectorId::SectorA,
+                udp_addr: addr,
+                tcp_addr: "127.0.0.1:26566".parse().unwrap(),
+            }),
+            ShardMeshMessage::GhostSync {
+                source_sector: SectorId::SectorA,
+                ghosts: vec![transfer.clone()],
+            },
+            ShardMeshMessage::HandoffTransfer {
+                tank: transfer,
+                client_udp_addr: "127.0.0.1:41000".parse().unwrap(),
+                target_sector: SectorId::SectorB,
+            },
+            ShardMeshMessage::HandoffAck {
+                tank_id: 99,
+                target_sector: SectorId::SectorB,
+                target_udp_addr: addr,
+            },
+            ShardMeshMessage::BulletTransfer(BulletTransfer {
+                owner_id: 99,
+                pos: Vec2::new(1002.0, 500.0),
+                vel: Vec2::new(750.0, 0.0),
+                ttl: 1.5,
+            }),
+        ];
+
+        for msg in messages {
+            let encoded = serialize_mesh_message(&msg).unwrap();
+            let decoded = deserialize_mesh_message(&encoded).unwrap();
+            assert_eq!(msg, decoded);
+        }
     }
 }

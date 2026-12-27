@@ -1,14 +1,16 @@
-//! Non-blocking client UDP transport for input sending and snapshot polling.
+//! Non-blocking client UDP transport supporting dynamic shard redirection.
 
 use crate::config::net;
 use crate::state::ClientState;
 use protocol::{InputFrame, Packet};
 use std::io;
-use std::net::{ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 
-/// Manages the client's non-blocking UDP socket and input send cadence.
+/// Manages the client's unconnected non-blocking UDP socket so shard handoffs
+/// can seamlessly redirect traffic to a new worker endpoint.
 pub struct NetworkClient {
     socket: UdpSocket,
+    server_addr: SocketAddr,
     buf: [u8; net::RECV_BUF_SIZE],
     packet_timer: f32,
     pending_shoot: bool,
@@ -17,7 +19,7 @@ pub struct NetworkClient {
 }
 
 impl NetworkClient {
-    /// Binds an ephemeral UDP socket on any interface and connects it to `server_addr`.
+    /// Binds an ephemeral UDP socket on any interface targeting `server_addr`.
     pub fn connect(server_addr: &str, player_name: String) -> io::Result<Self> {
         let remote = server_addr.to_socket_addrs()?.next().ok_or_else(|| {
             io::Error::new(
@@ -33,11 +35,11 @@ impl NetworkClient {
 
         let socket = UdpSocket::bind(bind_addr)?;
         socket.set_nonblocking(true)?;
-        socket.connect(remote)?;
-        println!("Connected UDP client to {remote}");
+        println!("Targeting shard UDP endpoint {remote}");
 
         let client = Self {
             socket,
+            server_addr: remote,
             buf: [0u8; net::RECV_BUF_SIZE],
             packet_timer: 0.0,
             pending_shoot: false,
@@ -56,9 +58,7 @@ impl NetworkClient {
         let packet = Packet::Join {
             name: self.player_name.clone(),
         };
-        if let Ok(bytes) = protocol::serialize_packet(&packet) {
-            let _ = self.socket.send(&bytes);
-        }
+        self.send_packet(&packet);
     }
 
     /// Re-sends `Join` periodically until the server assigns a local tank ID.
@@ -75,12 +75,23 @@ impl NetworkClient {
 
     /// Drains all pending server datagrams and applies them to `state`.
     pub fn poll_packets(&mut self, state: &mut ClientState) {
-        while let Ok(len) = self.socket.recv(&mut self.buf) {
-            match protocol::deserialize_packet(&self.buf[..len]) {
-                Ok(Packet::ServerSnap(snapshot)) => state.apply_snapshot(snapshot),
-                Ok(Packet::AssignTank(id)) => state.assign_local_tank(id),
-                Ok(other) => eprintln!("Ignoring unexpected packet from server: {other:?}"),
-                Err(err) => eprintln!("Failed to deserialize packet: {err}"),
+        loop {
+            match self.socket.recv_from(&mut self.buf) {
+                Ok((len, src)) => {
+                    if let Ok(packet) = protocol::deserialize_packet(&self.buf[..len]) {
+                        self.handle_packet(packet, src, state);
+                    }
+                }
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::ConnectionReset =>
+                {
+                    break;
+                }
+                Err(err) => {
+                    eprintln!("Client UDP recv error: {err}");
+                    break;
+                }
             }
         }
     }
@@ -99,11 +110,47 @@ impl NetworkClient {
         frame.shoot = self.pending_shoot;
         self.pending_shoot = false;
 
-        match protocol::serialize_packet(&Packet::Input(frame)) {
-            Ok(bytes) => {
-                let _ = self.socket.send(&bytes);
+        self.send_packet(&Packet::Input(frame));
+    }
+
+    fn handle_packet(&mut self, packet: Packet, src: SocketAddr, state: &mut ClientState) {
+        match packet {
+            Packet::ServerSnap(snapshot) => {
+                if src == self.server_addr {
+                    state.apply_snapshot(snapshot);
+                }
             }
-            Err(err) => eprintln!("Failed to serialize InputFrame: {err}"),
+            Packet::AssignTank(id) => {
+                if src == self.server_addr {
+                    state.assign_local_tank(id);
+                }
+            }
+            Packet::RedirectShard {
+                tank_id,
+                new_udp_addr,
+                sector,
+            } => {
+                println!(
+                    "Redirected tank #{tank_id} to Sector {} at {new_udp_addr}",
+                    sector.as_str()
+                );
+                self.server_addr = new_udp_addr;
+                state.on_shard_redirect(sector);
+                self.send_packet(&Packet::ResumeTank {
+                    tank_id,
+                    name: self.player_name.clone(),
+                });
+            }
+            other => eprintln!("Ignoring unexpected packet from {src}: {other:?}"),
+        }
+    }
+
+    fn send_packet(&self, packet: &Packet) {
+        match protocol::serialize_packet(packet) {
+            Ok(bytes) => {
+                let _ = self.socket.send_to(&bytes, self.server_addr);
+            }
+            Err(err) => eprintln!("Failed to serialize packet: {err}"),
         }
     }
 }

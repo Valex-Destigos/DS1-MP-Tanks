@@ -6,6 +6,7 @@
 pub mod config;
 pub mod map;
 pub mod physics;
+pub mod sector;
 pub mod tank;
 pub mod world;
 

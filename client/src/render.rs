@@ -317,9 +317,10 @@ fn draw_crosshair(pos: Vec2) {
 }
 
 fn draw_hud(state: &ClientState, drawn_obstacles: usize) {
+    let sector_label = state.current_sector.map_or("?", protocol::SectorId::as_str);
     let tick_text = match state.server_tick {
-        Some(tick) => format!("Server tick: {tick}"),
-        None => "Server tick: waiting for snapshot...".to_owned(),
+        Some(tick) => format!("Sector {sector_label} | Server tick: {tick}"),
+        None => format!("Sector {sector_label} | Waiting for snapshot..."),
     };
     let tank_text = match state.local_tank() {
         Some(t) => format!(
