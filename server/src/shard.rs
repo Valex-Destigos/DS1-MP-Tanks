@@ -959,8 +959,12 @@ impl ShardServer {
                 powerups,
             } => {
                 let prev_epoch = self.membership.topology_epoch;
-                self.membership
-                    .apply_topology_update(leader_id, topology_epoch, &assignments);
+                let applied =
+                    self.membership
+                        .apply_topology_update(leader_id, topology_epoch, &assignments);
+                if !applied {
+                    return;
+                }
                 if self.last_committed_event_seq == 0 && !powerups.is_empty() {
                     self.world.sync_initial_powerups(&powerups);
                 }
@@ -968,11 +972,29 @@ impl ShardServer {
                     self.health.set_leader(Some(leader_id), Instant::now());
                 }
                 self.leader_suspected = None;
+
+                // Reconcile local owned_regions with the committed cluster topology so a restarted
+                // node relinquishes any former region that was already taken over by a standby.
+                let my_id = self.self_info.read().await.node_id;
+                let assigned_to_me: HashSet<RegionId> = assignments
+                    .iter()
+                    .filter(|a| a.primary == my_id)
+                    .map(|a| a.region.id)
+                    .collect();
+                let relinquished: Vec<RegionId> = self
+                    .owned_regions
+                    .difference(&assigned_to_me)
+                    .copied()
+                    .collect();
+                for rid in relinquished {
+                    self.owned_regions.remove(&rid);
+                    self.tank_regions.retain(|_, r| *r != rid);
+                }
+
                 if self.membership.topology_epoch > prev_epoch {
                     self.broadcast_region_layout_to_clients().await;
                 }
 
-                let my_id = self.self_info.read().await.node_id;
                 if leader_id < my_id
                     && !self.excluded_leaders.contains(&leader_id)
                     && !self.bully.is_in_progress()
@@ -3735,5 +3757,100 @@ mod tests {
                 got_2_layout = true;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn single_worker_crash_activates_standby_and_restarted_worker_relinquishes_old_region() {
+        let (mut master, info_m) =
+            spawn_test_node_with_role(10, DEFAULT_REGION_A, NodeRole::Matchmaster).await;
+        let (mut worker_b, info_b) =
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Worker).await;
+        let (mut standby, info_s) = spawn_test_node_with_role(3, 0, NodeRole::Worker).await;
+
+        worker_b.mesh.ensure_connected(info_m.clone()).await;
+        standby.mesh.ensure_connected(info_m.clone()).await;
+        standby.mesh.ensure_connected(info_b.clone()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.mesh.connected_peers().await.len() < 2
+            || worker_b.mesh.connected_peers().await.len() < 2
+            || standby.mesh.connected_peers().await.len() < 2
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while master.membership.backup_for(DEFAULT_REGION_B) != Some(info_s.node_id)
+            || worker_b.membership.backup_for(DEFAULT_REGION_B) != Some(info_s.node_id)
+        {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut worker_b).await;
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Replicate a tank checkpoint from worker_b to Standby #3.
+        let tank_id = worker_b
+            .world
+            .spawn_tank_at(88, Vec2::new(1500.0, 600.0))
+            .id;
+        worker_b.tank_regions.insert(tank_id, DEFAULT_REGION_B);
+        worker_b.replicate_checkpoints().await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while standby.checkpoints.get(DEFAULT_REGION_B).is_none() {
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 1. Only worker_b crashes -> Standby #3 takes over Region #2 (NOT active Matchmaster #10!).
+        let future = Instant::now() + Duration::from_millis(health_cfg::FAILURE_TIMEOUT_MS + 50);
+        master.health.record_response(info_s.node_id, future);
+        master.on_heartbeat_tick(future).await;
+
+        assert_eq!(
+            master.membership.primary_for(DEFAULT_REGION_B),
+            Some(info_s.node_id)
+        );
+        assert_eq!(master.owned_regions.len(), 1);
+        assert!(master.owned_regions.contains(&DEFAULT_REGION_A));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !standby.owned_regions.contains(&DEFAULT_REGION_B) {
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(standby.world.tank(tank_id).is_some());
+
+        // 2. Crashed worker #2 restarts with its old `--sector b` flag (initial_region = 2).
+        // After receiving TopologyUpdate from Matchmaster, it must relinquish Region #2 and
+        // report 0 owned regions (Standby) instead of falsely claiming Region #2!
+        drop(worker_b);
+        let (mut restarted_b, _info_b2) =
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Worker).await;
+        assert!(restarted_b.owned_regions.contains(&DEFAULT_REGION_B));
+
+        restarted_b.mesh.ensure_connected(info_m.clone()).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !restarted_b.owned_regions.is_empty()
+            || master.membership.backup_for(DEFAULT_REGION_B) != Some(2)
+        {
+            drain_mesh(&mut master).await;
+            drain_mesh(&mut restarted_b).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        assert!(restarted_b.owned_regions.is_empty());
+        assert_eq!(
+            restarted_b.membership.primary_for(DEFAULT_REGION_B),
+            Some(info_s.node_id)
+        );
+        assert_eq!(master.membership.standby_nodes(), vec![2]);
+        let debug_snap = restarted_b.build_debug_snapshot().await;
+        assert!(debug_snap.owned_regions.is_empty());
     }
 }

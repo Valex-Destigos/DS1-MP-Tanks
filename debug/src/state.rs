@@ -250,19 +250,39 @@ impl DebugClusterState {
     }
 
     /// Returns all active regions across online shards paired with their owning node ID,
-    /// falling back to the latest topology assignments if individual shards have not yet reported.
+    /// preferring committed assignments from the highest-epoch online shard so momentarily
+    /// restarting nodes cannot shadow the true owner.
     #[must_use]
     pub fn online_regions(&self, now: Instant) -> Vec<(NodeId, Region)> {
         let mut by_region: BTreeMap<protocol::RegionId, (NodeId, Region)> = BTreeMap::new();
-        for obs in self.shards.values().filter(|o| !o.is_stale(now)) {
-            for &region in &obs.snapshot.owned_regions {
-                by_region.insert(region.id, (obs.snapshot.node_id, region));
+        let best_with_assignments = self
+            .shards
+            .values()
+            .filter(|o| !o.is_stale(now) && !o.snapshot.assignments.is_empty())
+            .max_by_key(|o| {
+                (
+                    o.snapshot.topology_epoch,
+                    o.snapshot.role == NodeRole::Matchmaster,
+                    o.snapshot.node_id,
+                )
+            });
+
+        if let Some(source) = best_with_assignments {
+            for a in &source.snapshot.assignments {
+                let owner_online = self
+                    .shards
+                    .get(&a.primary)
+                    .is_some_and(|o| !o.is_stale(now));
+                if owner_online {
+                    by_region.insert(a.region.id, (a.primary, a.region));
+                }
             }
         }
+
         if by_region.is_empty() {
             for obs in self.shards.values().filter(|o| !o.is_stale(now)) {
-                for a in &obs.snapshot.assignments {
-                    by_region.insert(a.region.id, (a.primary, a.region));
+                for &region in &obs.snapshot.owned_regions {
+                    by_region.insert(region.id, (obs.snapshot.node_id, region));
                 }
             }
         }

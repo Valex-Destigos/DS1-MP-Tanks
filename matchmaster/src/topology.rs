@@ -391,15 +391,17 @@ impl ClusterMembership {
     }
 
     /// Replaces the local region assignment map from a Matchmaster `TopologyUpdate`.
-    /// Ignores updates with a strictly older `topology_epoch` (unless `topology_epoch == 0`).
+    ///
+    /// Ignores updates with a strictly older `topology_epoch` so a restarted node at epoch `0`
+    /// cannot overwrite a live post-failover cluster topology. Returns `true` if applied.
     pub fn apply_topology_update(
         &mut self,
         leader_id: NodeId,
         topology_epoch: u64,
         assignments: &[RegionAssignment],
-    ) {
-        if topology_epoch < self.topology_epoch && topology_epoch != 0 {
-            return;
+    ) -> bool {
+        if topology_epoch < self.topology_epoch {
+            return false;
         }
         self.leader_id = Some(leader_id);
         self.topology_epoch = topology_epoch;
@@ -407,6 +409,7 @@ impl ClusterMembership {
         for &info in assignments {
             self.assignments.insert(info.region.id, info);
         }
+        true
     }
 
     /// Returns the sorted IDs of crashed nodes that are still listed as primary
@@ -437,6 +440,10 @@ impl ClusterMembership {
     }
 
     /// Picks a distinct alive backup node for every assigned region.
+    ///
+    /// Always prefers idle Standby nodes (0 owned regions) first so standby servers receive
+    /// live checkpoints and take over immediately when any single active shard crashes;
+    /// falls back to the least-loaded alive node (breaking ties toward adjacent neighbors).
     pub fn recompute_backups(&mut self) {
         let alive: Vec<NodeId> = self.alive_member_ids();
         let region_primaries: Vec<(RegionId, NodeId, Rect)> = self
@@ -445,25 +452,33 @@ impl ClusterMembership {
             .map(|a| (a.region.id, a.primary, a.region.bounds))
             .collect();
 
+        let owned_count = |node_id: NodeId| -> usize {
+            region_primaries
+                .iter()
+                .filter(|&&(_, primary, _)| primary == node_id)
+                .count()
+        };
+
         for assignment in self.assignments.values_mut() {
-            // Prefer an alive neighbor node owning an adjacent region, else any other alive node.
-            let adjacent_primary = region_primaries.iter().find_map(|&(rid, primary, bounds)| {
-                if rid != assignment.region.id
-                    && primary != assignment.primary
-                    && alive.contains(&primary)
-                    && assignment.region.bounds.overlaps_inclusive(bounds)
-                {
-                    Some(primary)
-                } else {
-                    None
-                }
-            });
-            assignment.backup = adjacent_primary
-                .or_else(|| alive.iter().copied().find(|&id| id != assignment.primary));
+            let primary = assignment.primary;
+            let bounds = assignment.region.bounds;
+            let best_backup = alive
+                .iter()
+                .copied()
+                .filter(|&id| id != primary)
+                .min_by_key(|&id| {
+                    let load = owned_count(id);
+                    let is_adjacent = region_primaries.iter().any(|&(rid, p, b)| {
+                        rid != assignment.region.id && p == id && bounds.overlaps_inclusive(b)
+                    });
+                    // Sort order: lowest region load first (0 = standby!), then adjacent neighbor, then ID.
+                    (load, !is_adjacent, id)
+                });
+            assignment.backup = best_backup;
         }
     }
 
-    /// Marks `crashed_id` crashed and promotes its backup neighbor to primary for any orphaned regions.
+    /// Marks `crashed_id` crashed and promotes its hot-standby/backup node to primary for any orphaned regions.
     ///
     /// Returns the list of regions that were reassigned along with their new primary node.
     pub fn reassign_failed_node(&mut self, crashed_id: NodeId) -> Vec<RegionAssignment> {
@@ -471,15 +486,45 @@ impl ClusterMembership {
         let alive: Vec<NodeId> = self.alive_member_ids();
         let mut reassigned = Vec::new();
 
+        // Track region loads dynamically as orphaned regions are reassigned so multiple
+        // standby nodes share takeovers evenly.
+        let mut load_map: BTreeMap<NodeId, usize> =
+            alive.iter().copied().map(|id| (id, 0usize)).collect();
+        for a in self.assignments.values() {
+            if a.primary != crashed_id
+                && let Some(cnt) = load_map.get_mut(&a.primary)
+            {
+                *cnt += 1;
+            }
+        }
+
         for assignment in self.assignments.values_mut() {
             if assignment.primary == crashed_id {
-                let replacement = assignment
+                let valid_backup = assignment
                     .backup
-                    .filter(|&id| id != crashed_id && alive.contains(&id))
-                    .or_else(|| alive.first().copied());
+                    .filter(|&id| id != crashed_id && alive.contains(&id));
+                let standby_candidate = alive
+                    .iter()
+                    .copied()
+                    .min_by_key(|&id| (load_map.get(&id).copied().unwrap_or(usize::MAX), id));
+
+                // Prefer the designated backup if it is at least as lightly loaded as the best standby;
+                // otherwise prefer an idle standby node so active workers aren't overloaded.
+                let replacement = match (valid_backup, standby_candidate) {
+                    (Some(b), Some(s)) => {
+                        let b_load = load_map.get(&b).copied().unwrap_or(usize::MAX);
+                        let s_load = load_map.get(&s).copied().unwrap_or(usize::MAX);
+                        if s_load < b_load { Some(s) } else { Some(b) }
+                    }
+                    (Some(b), None) => Some(b),
+                    (None, Some(s)) => Some(s),
+                    (None, None) => None,
+                };
+
                 if let Some(new_primary) = replacement {
                     assignment.primary = new_primary;
                     assignment.backup = None;
+                    *load_map.entry(new_primary).or_insert(0) += 1;
                     reassigned.push(*assignment);
                 }
             } else if assignment.backup == Some(crashed_id) {
@@ -622,5 +667,31 @@ mod tests {
         assert_eq!(membership.primary_for(2), Some(3));
         assert_eq!(membership.standby_nodes(), vec![2]);
         assert_eq!(membership.topology_epoch, 3);
+    }
+
+    #[test]
+    fn standby_node_is_chosen_as_backup_and_takes_over_when_single_worker_crashes() {
+        let mut membership = ClusterMembership::new();
+        membership.upsert_member(info(10, DEFAULT_REGION_A));
+        membership.upsert_member(info(2, DEFAULT_REGION_B));
+        membership.upsert_member(info(3, 0)); // Standby
+
+        // Standby node #3 must be selected as hot backup for BOTH active regions!
+        assert_eq!(membership.backup_for(DEFAULT_REGION_A), Some(3));
+        assert_eq!(membership.backup_for(DEFAULT_REGION_B), Some(3));
+
+        // When only active worker #2 crashes, Standby #3 takes over Region #2 (NOT active #10!).
+        let reassigned = membership.reassign_failed_node(2);
+        assert_eq!(reassigned.len(), 1);
+        assert_eq!(reassigned[0].region.id, DEFAULT_REGION_B);
+        assert_eq!(reassigned[0].primary, 3);
+        assert_eq!(membership.primary_for(DEFAULT_REGION_A), Some(10));
+        assert_eq!(membership.primary_for(DEFAULT_REGION_B), Some(3));
+        assert!(membership.standby_nodes().is_empty());
+
+        // Stale epoch-0 TopologyUpdate from a restarted node must be rejected.
+        assert!(!membership.apply_topology_update(2, 0, &[]));
+        assert_eq!(membership.topology_epoch, 1);
+        assert_eq!(membership.primary_for(DEFAULT_REGION_B), Some(3));
     }
 }
