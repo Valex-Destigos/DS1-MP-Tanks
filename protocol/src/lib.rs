@@ -3,8 +3,8 @@ use postcard::Error;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
-/// Maximum UDP datagram payload buffer size shared by client and server.
-pub const MAX_DATAGRAM_BYTES: usize = 2048;
+/// Maximum UDP datagram payload buffer size shared by client, debug observer, and server.
+pub const MAX_DATAGRAM_BYTES: usize = 8192;
 
 /// Default UDP port for the shard server (matches forwarded UDP port 25565).
 pub const DEFAULT_SERVER_PORT: u16 = 25565;
@@ -196,6 +196,34 @@ pub enum Packet {
         tank_id: u32,
         name: String,
     },
+    /// Passive read-only observer heartbeat sent by the `debug` visualizer (never spawns a tank).
+    DebugSubscribe,
+    /// Full per-shard telemetry snapshot streamed to passive `debug` observers.
+    DebugShardSnap(Box<DebugShardSnapshot>),
+}
+
+/// Complete read-only shard state and cluster telemetry streamed to the `debug` visualizer.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct DebugShardSnapshot {
+    pub node_id: NodeId,
+    pub role: NodeRole,
+    pub owned_sectors: Vec<SectorId>,
+    pub leader_id: Option<NodeId>,
+    pub assignments: Vec<SectorAssignmentInfo>,
+    pub tick: u64,
+    pub last_committed_event_seq: u64,
+    pub udp_addr: SocketAddr,
+    pub tcp_addr: SocketAddr,
+    pub connected_client_count: u32,
+    pub connected_peer_ids: Vec<NodeId>,
+    pub excluded_byzantine_leaders: Vec<NodeId>,
+    pub authoritative_tanks: Vec<TankSnapshot>,
+    pub ghost_tanks: Vec<TankSnapshot>,
+    pub authoritative_bullets: Vec<BulletSnapshot>,
+    pub ghost_bullets: Vec<BulletSnapshot>,
+    pub impacts: Vec<ImpactSnapshot>,
+    pub powerups: Vec<PowerUpSnapshot>,
+    pub scores: Vec<(u32, u32)>,
 }
 
 /// Complete authoritative state of a tank for ghost replication and shard handoff.
@@ -557,6 +585,32 @@ mod tests {
                 tank_id: 420,
                 sector: SectorId::SectorA,
             },
+            Packet::DebugSubscribe,
+            Packet::DebugShardSnap(Box::new(DebugShardSnapshot {
+                node_id: 1,
+                role: NodeRole::Matchmaster,
+                owned_sectors: vec![SectorId::SectorA],
+                leader_id: Some(1),
+                assignments: vec![SectorAssignmentInfo {
+                    sector: SectorId::SectorA,
+                    primary: 1,
+                    backup: Some(2),
+                }],
+                tick: 1000,
+                last_committed_event_seq: 12,
+                udp_addr: "127.0.0.1:25565".parse().unwrap(),
+                tcp_addr: "127.0.0.1:26565".parse().unwrap(),
+                connected_client_count: 2,
+                connected_peer_ids: vec![2],
+                excluded_byzantine_leaders: vec![9],
+                authoritative_tanks: vec![],
+                ghost_tanks: vec![],
+                authoritative_bullets: vec![],
+                ghost_bullets: vec![],
+                impacts: vec![],
+                powerups: vec![],
+                scores: vec![(420, 2)],
+            })),
         ]
     }
 
