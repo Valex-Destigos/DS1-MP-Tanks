@@ -275,6 +275,9 @@ impl ShardServer {
         if self.reply_if_recently_redirected(addr).await {
             return;
         }
+        if self.redirect_if_standby(addr).await {
+            return;
+        }
         let now = Instant::now();
         let primary_sector = self.primary_sector().await;
         let world = &mut self.world;
@@ -330,6 +333,9 @@ impl ShardServer {
         if self.reply_if_recently_redirected(addr).await {
             return;
         }
+        if self.redirect_if_standby(addr).await {
+            return;
+        }
 
         let now = Instant::now();
         // If a handed-off client sends Input before ResumeTank arrives, bind to its imported tank.
@@ -380,6 +386,34 @@ impl ShardServer {
             return true;
         }
         false
+    }
+
+    /// If this server owns zero sectors (standby node), redirect incoming UDP clients to
+    /// an active primary shard instead of spawning a local tank.
+    async fn redirect_if_standby(&self, addr: SocketAddr) -> bool {
+        if !self.owned_sectors.is_empty() {
+            return false;
+        }
+        let target = match self.membership.any_active_sector_endpoint() {
+            Some(ep) => Some(ep),
+            None => {
+                let peers = self.mesh.connected_peers().await;
+                peers
+                    .iter()
+                    .find(|p| p.sector == SectorId::SectorA)
+                    .or_else(|| peers.first())
+                    .map(|p| (p.sector, p.udp_addr))
+            }
+        };
+        if let Some((sector, new_udp_addr)) = target {
+            let redirect = Packet::RedirectShard {
+                tank_id: 0,
+                new_udp_addr,
+                sector,
+            };
+            self.send_packet(&redirect, addr).await;
+        }
+        true
     }
 
     async fn handle_mesh_event(&mut self, event: MeshEvent) {
@@ -503,8 +537,15 @@ impl ShardServer {
                     self.initial_election_at = None;
                     self.sequencer
                         .reset_for_leader(my_info.node_id, self.holdback.last_delivered_seq() + 1);
-                    self.membership.recompute_backups();
-                    self.broadcast_topology().await;
+                    let crashed_primaries = self.membership.crashed_primary_nodes();
+                    if crashed_primaries.is_empty() {
+                        self.membership.recompute_backups();
+                        self.broadcast_topology().await;
+                    } else {
+                        for crashed_id in crashed_primaries {
+                            self.handle_worker_crash(crashed_id).await;
+                        }
+                    }
                 }
                 BullyAction::BroadcastCoordinator { leader_id } => {
                     let latest = self.self_info.read().await.clone();
@@ -768,6 +809,14 @@ impl ShardServer {
                     self.health.set_leader(Some(leader_id), Instant::now());
                 }
                 self.leader_suspected = None;
+
+                let my_id = self.self_info.read().await.node_id;
+                if leader_id < my_id
+                    && !self.excluded_leaders.contains(&leader_id)
+                    && !self.bully.is_in_progress()
+                {
+                    self.start_bully_election(Instant::now()).await;
+                }
             }
             ShardMeshMessage::TakeoverSector {
                 sector,
@@ -2199,5 +2248,182 @@ mod tests {
             time::sleep(Duration::from_millis(15)).await;
         }
         assert!(srv_a.world.snapshot().bullets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn leader_crash_triggers_bully_promotion_and_orphaned_sector_takeover() {
+        let (mut master, info_m) =
+            spawn_test_node_with_role(3, SectorId::SectorA, NodeRole::Matchmaster).await;
+        let (mut worker, info_w) =
+            spawn_test_node_with_role(2, SectorId::SectorB, NodeRole::Worker).await;
+
+        worker.mesh.ensure_connected(info_m.clone()).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while master.mesh.connected_peers().await.is_empty()
+            || worker.mesh.connected_peers().await.is_empty()
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        drain_mesh(&mut master).await;
+        drain_mesh(&mut worker).await;
+
+        // Wait until worker receives topology and a SectorA checkpoint from the Matchmaster.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while worker.membership.primary_for(SectorId::SectorA) != Some(info_m.node_id) {
+            drain_mesh(&mut worker).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+        let tank_id = master.world.spawn_tank_at(55, Vec2::new(250.0, 400.0)).id;
+        master.tank_sectors.insert(tank_id, SectorId::SectorA);
+        master
+            .clients
+            .insert_transferred(client_addr, tank_id, Instant::now());
+        master.replicate_checkpoints().await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while worker.checkpoints.get(SectorId::SectorA).is_none() {
+            drain_mesh(&mut worker).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Simulate Matchmaster #3 crashing: worker detects timeout, wins Bully election,
+        // promotes to Matchmaster, and immediately recovers SectorA from checkpoint!
+        let future = Instant::now() + Duration::from_millis(health_cfg::FAILURE_TIMEOUT_MS + 50);
+        worker.on_heartbeat_tick(future).await;
+
+        assert_eq!(worker.self_info.read().await.role, NodeRole::Matchmaster);
+        assert_eq!(worker.membership.leader_id, Some(info_w.node_id));
+        assert!(worker.owned_sectors.contains(&SectorId::SectorA));
+        assert!(worker.world.tank(tank_id).is_some());
+
+        let mut buf = [0u8; 512];
+        let (len, _) = time::timeout(Duration::from_secs(1), client_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let pkt = protocol::deserialize_packet(&buf[..len]).unwrap();
+        assert_eq!(
+            pkt,
+            Packet::RedirectShard {
+                tank_id,
+                new_udp_addr: info_w.udp_addr,
+                sector: SectorId::SectorA,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn higher_id_rejoin_reclaims_matchmaster_on_topology_update() {
+        let (mut low_leader, info_low) =
+            spawn_test_node_with_role(2, SectorId::SectorA, NodeRole::Matchmaster).await;
+        let (mut high_rejoin, info_high) =
+            spawn_test_node_with_role(5, SectorId::SectorB, NodeRole::Worker).await;
+
+        high_rejoin.mesh.ensure_connected(info_low.clone()).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while low_leader.mesh.connected_peers().await.is_empty()
+            || high_rejoin.mesh.connected_peers().await.is_empty()
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // low_leader accepts PeerConnected and broadcasts TopologyUpdate (leader_id = 2 < 5).
+        // high_rejoin receives TopologyUpdate and immediately triggers Bully election to reclaim.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while high_rejoin.self_info.read().await.role != NodeRole::Matchmaster
+            || low_leader.membership.leader_id != Some(info_high.node_id)
+        {
+            drain_mesh(&mut low_leader).await;
+            drain_mesh(&mut high_rejoin).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        assert_eq!(
+            high_rejoin.self_info.read().await.role,
+            NodeRole::Matchmaster
+        );
+        assert_eq!(low_leader.self_info.read().await.role, NodeRole::Worker);
+        assert_eq!(low_leader.membership.leader_id, Some(info_high.node_id));
+    }
+
+    #[tokio::test]
+    async fn standby_node_redirects_udp_join_and_input_without_spawning_tank() {
+        let (mut active, info_active) =
+            spawn_test_node_with_role(1, SectorId::SectorA, NodeRole::Matchmaster).await;
+        let (mut standby, _info_standby) =
+            spawn_test_node_with_role(2, SectorId::SectorB, NodeRole::Worker).await;
+        // Put node #2 into Standby (0 owned sectors).
+        standby.owned_sectors.clear();
+
+        standby.mesh.ensure_connected(info_active.clone()).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while active.mesh.connected_peers().await.is_empty()
+            || standby.mesh.connected_peers().await.is_empty()
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while standby.membership.primary_for(SectorId::SectorA) != Some(info_active.node_id) {
+            drain_mesh(&mut active).await;
+            drain_mesh(&mut standby).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+
+        // UDP Join to standby -> RedirectShard to active SectorA, zero local tanks spawned.
+        standby.handle_join(client_addr, "Pilot".to_owned()).await;
+        assert!(standby.world.tanks().next().is_none());
+
+        let mut buf = [0u8; 512];
+        let (len, _) = time::timeout(Duration::from_secs(1), client_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            protocol::deserialize_packet(&buf[..len]).unwrap(),
+            Packet::RedirectShard {
+                tank_id: 0,
+                new_udp_addr: info_active.udp_addr,
+                sector: SectorId::SectorA,
+            }
+        );
+
+        // UDP Input to standby -> also RedirectShard, still zero local tanks spawned.
+        standby
+            .handle_input(
+                client_addr,
+                InputFrame {
+                    seq: 1,
+                    move_dir: Vec2::X,
+                    aim_world: Vec2::ZERO,
+                    shoot: false,
+                },
+            )
+            .await;
+        assert!(standby.world.tanks().next().is_none());
+        let (len, _) = time::timeout(Duration::from_secs(1), client_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            protocol::deserialize_packet(&buf[..len]).unwrap(),
+            Packet::RedirectShard {
+                tank_id: 0,
+                new_udp_addr: info_active.udp_addr,
+                sector: SectorId::SectorA,
+            }
+        );
     }
 }

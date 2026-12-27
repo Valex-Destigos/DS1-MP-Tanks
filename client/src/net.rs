@@ -145,10 +145,14 @@ impl NetworkClient {
                 );
                 self.server_addr = new_udp_addr;
                 state.on_shard_redirect(sector);
-                self.send_packet(&Packet::ResumeTank {
-                    tank_id,
-                    name: self.player_name.clone(),
-                });
+                if tank_id == 0 {
+                    self.send_join();
+                } else {
+                    self.send_packet(&Packet::ResumeTank {
+                        tank_id,
+                        name: self.player_name.clone(),
+                    });
+                }
                 self.force_send_input = true;
             }
             other => eprintln!("Ignoring unexpected packet from {src}: {other:?}"),
