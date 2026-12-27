@@ -1,5 +1,6 @@
 //! MP Tanks shard worker entry point.
 
+mod admin;
 mod config;
 mod discovery;
 mod mesh;
