@@ -7,4 +7,5 @@ edition = "2024"
 matchmaster.workspace = true
 protocol.workspace = true
 simulation.workspace = true
+socket2.workspace = true
 tokio.workspace = true

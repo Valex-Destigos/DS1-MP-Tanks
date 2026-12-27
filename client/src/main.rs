@@ -2,18 +2,54 @@
 
 mod camera;
 mod config;
+mod discovery;
 mod input;
 mod net;
 mod render;
 mod state;
 
 use crate::camera::ViewportCamera;
-use crate::config::view;
+use crate::config::{net as net_cfg, view};
 use crate::input::InputSampler;
 use crate::net::NetworkClient;
 use crate::state::ClientState;
 use macroquad::prelude::*;
 use simulation::config::arena;
+use std::time::Duration;
+
+fn resolve_server_addr() -> String {
+    if let Some(explicit) = net_cfg::explicit_server_addr() {
+        return explicit;
+    }
+
+    let mcast = net_cfg::default_multicast_addr();
+    let timeout = Duration::from_millis(net_cfg::DISCOVERY_TIMEOUT_MS);
+    match discovery::discover_shards(mcast, timeout) {
+        Ok(nodes) => {
+            if let Some(chosen) = discovery::select_initial_shard(&nodes) {
+                println!(
+                    "Discovered {} shard(s); connecting to node #{} (sector {}) at {}",
+                    nodes.len(),
+                    chosen.node_id,
+                    chosen.sector.as_str(),
+                    chosen.udp_addr
+                );
+                return chosen.udp_addr.to_string();
+            }
+            eprintln!(
+                "No shards responded on multicast {mcast}; falling back to {}",
+                net_cfg::SERVER_ADDR
+            );
+        }
+        Err(err) => {
+            eprintln!(
+                "Multicast discovery failed ({err}); falling back to {}",
+                net_cfg::SERVER_ADDR
+            );
+        }
+    }
+    net_cfg::SERVER_ADDR.to_owned()
+}
 
 fn window_conf() -> Conf {
     Conf {
@@ -31,7 +67,7 @@ async fn main() {
     let mut state = ClientState::new();
     let mut camera = ViewportCamera::new(arena::SPAWN_POS);
     let mut input = InputSampler::new();
-    let server_addr = config::net::resolve_server_addr();
+    let server_addr = resolve_server_addr();
     let mut network =
         NetworkClient::connect(&server_addr).expect("Failed to initialize UDP client socket.");
 
