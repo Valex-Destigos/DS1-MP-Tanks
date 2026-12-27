@@ -220,6 +220,17 @@ pub enum ShardMeshMessage {
         sector: SectorId,
         crashed_node: NodeId,
     },
+    Election {
+        candidate_id: NodeId,
+    },
+    Answer {
+        responder_id: NodeId,
+    },
+    Coordinator {
+        leader_id: NodeId,
+        tcp_addr: SocketAddr,
+        udp_addr: SocketAddr,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -486,6 +497,13 @@ mod tests {
             ShardMeshMessage::TakeoverSector {
                 sector: SectorId::SectorA,
                 crashed_node: 1,
+            },
+            ShardMeshMessage::Election { candidate_id: 2 },
+            ShardMeshMessage::Answer { responder_id: 3 },
+            ShardMeshMessage::Coordinator {
+                leader_id: 3,
+                tcp_addr: "127.0.0.1:26565".parse().unwrap(),
+                udp_addr: "127.0.0.1:25565".parse().unwrap(),
             },
         ];
 
