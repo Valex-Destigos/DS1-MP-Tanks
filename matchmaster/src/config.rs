@@ -14,3 +14,11 @@ pub mod health {
 pub mod checkpoint {
     pub const CHECKPOINT_INTERVAL_MS: u64 = 1000;
 }
+
+/// Garcia-Molina Bully leader election timeout constants.
+pub mod election {
+    pub const ELECTION_ANSWER_TIMEOUT_MS: u64 = 600;
+    pub const COORDINATOR_TIMEOUT_MS: u64 = 1500;
+    pub const INITIAL_ELECTION_DELAY_MS: u64 = 800;
+    pub const ELECTION_POLL_INTERVAL_MS: u64 = 100;
+}

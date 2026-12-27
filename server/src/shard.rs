@@ -4,8 +4,10 @@ use crate::config::net;
 use crate::discovery::ClusterDirectory;
 use crate::mesh::{MeshEvent, ShardMeshHandle};
 use crate::session::ClientRegistry;
-use matchmaster::config::{checkpoint as cp_cfg, health as health_cfg};
-use matchmaster::{CheckpointStore, ClusterMembership, HeartbeatTracker};
+use matchmaster::config::{checkpoint as cp_cfg, election as election_cfg, health as health_cfg};
+use matchmaster::{
+    BullyAction, BullyElection, CheckpointStore, ClusterMembership, HeartbeatTracker,
+};
 use protocol::{
     ClusterNodeInfo, InputFrame, NodeId, NodeRole, Packet, SectorCheckpoint, SectorId,
     ShardMeshMessage, TankTransferState,
@@ -58,6 +60,12 @@ pub struct ShardServer {
     leader_suspected: Option<NodeId>,
     /// Latest committed event sequence number included in checkpoints.
     last_committed_event_seq: u64,
+    /// Garcia-Molina Bully leader election state machine.
+    bully: BullyElection,
+    /// Nodes excluded from leadership (e.g. detected Byzantine coordinators).
+    excluded_leaders: HashSet<NodeId>,
+    /// Earliest time to trigger an initial election if no leader has been discovered yet.
+    initial_election_at: Option<Instant>,
 }
 
 impl ShardServer {
@@ -87,6 +95,12 @@ impl ShardServer {
             membership.leader_id = Some(info.node_id);
         }
 
+        let initial_election_at = if info.role == NodeRole::Matchmaster {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(election_cfg::INITIAL_ELECTION_DELAY_MS))
+        };
+
         Ok(Self {
             socket,
             world: World::for_node(info.node_id),
@@ -107,6 +121,9 @@ impl ShardServer {
             checkpoints: CheckpointStore::new(),
             leader_suspected: None,
             last_committed_event_seq: 0,
+            bully: BullyElection::new(info.node_id),
+            excluded_leaders: HashSet::new(),
+            initial_election_at,
         })
     }
 
@@ -132,6 +149,11 @@ impl ShardServer {
             time::interval(Duration::from_millis(cp_cfg::CHECKPOINT_INTERVAL_MS));
         checkpoint_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+        let mut election_interval = time::interval(Duration::from_millis(
+            election_cfg::ELECTION_POLL_INTERVAL_MS,
+        ));
+        election_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
         loop {
             tokio::select! {
                 recv = self.socket.recv_from(&mut self.buf) => {
@@ -152,6 +174,9 @@ impl ShardServer {
                 }
                 _ = checkpoint_interval.tick() => {
                     self.replicate_checkpoints().await;
+                }
+                _ = election_interval.tick() => {
+                    self.poll_election(Instant::now()).await;
                 }
                 _ = tick_interval.tick() => {
                     self.step_and_broadcast().await;
@@ -330,6 +355,86 @@ impl ShardServer {
                     health_cfg::FAILURE_TIMEOUT_MS
                 );
                 self.leader_suspected = Some(suspected_id);
+                self.membership.mark_crashed(suspected_id);
+                self.start_bully_election(now).await;
+            }
+        }
+    }
+
+    async fn poll_election(&mut self, now: Instant) {
+        if let Some(start_at) = self.initial_election_at
+            && now >= start_at
+        {
+            self.initial_election_at = None;
+            if self.membership.leader_id.is_none() && !self.bully.is_in_progress() {
+                self.start_bully_election(now).await;
+                return;
+            }
+        }
+        let alive = self.membership.alive_member_ids();
+        let actions = self.bully.poll_timeout(&alive, &self.excluded_leaders, now);
+        self.apply_bully_actions(actions, now).await;
+    }
+
+    async fn start_bully_election(&mut self, now: Instant) {
+        let alive = self.membership.alive_member_ids();
+        let actions = self
+            .bully
+            .start_election(&alive, &self.excluded_leaders, now);
+        self.apply_bully_actions(actions, now).await;
+    }
+
+    async fn apply_bully_actions(&mut self, actions: Vec<BullyAction>, now: Instant) {
+        let my_info = self.self_info.read().await.clone();
+        for action in actions {
+            match action {
+                BullyAction::SendElection { to } => {
+                    let msg = ShardMeshMessage::Election {
+                        candidate_id: my_info.node_id,
+                    };
+                    let _ = self.mesh.send_to_node(to, msg).await;
+                }
+                BullyAction::SendAnswer { to } => {
+                    let msg = ShardMeshMessage::Answer {
+                        responder_id: my_info.node_id,
+                    };
+                    let _ = self.mesh.send_to_node(to, msg).await;
+                }
+                BullyAction::BecomeLeader => {
+                    println!(
+                        "Node #{} won Bully election -> Matchmaster",
+                        my_info.node_id
+                    );
+                    self.self_info.write().await.role = NodeRole::Matchmaster;
+                    self.membership.leader_id = Some(my_info.node_id);
+                    self.health.set_leader(None, now);
+                    self.leader_suspected = None;
+                    self.initial_election_at = None;
+                    self.membership.recompute_backups();
+                    self.broadcast_topology().await;
+                }
+                BullyAction::BroadcastCoordinator { leader_id } => {
+                    let latest = self.self_info.read().await.clone();
+                    let msg = ShardMeshMessage::Coordinator {
+                        leader_id,
+                        tcp_addr: latest.tcp_addr,
+                        udp_addr: latest.udp_addr,
+                    };
+                    self.mesh.broadcast(&msg).await;
+                }
+                BullyAction::RecognizeLeader { leader_id } => {
+                    if leader_id != my_info.node_id {
+                        self.self_info.write().await.role = NodeRole::Worker;
+                    }
+                    self.membership.leader_id = Some(leader_id);
+                    self.health.set_leader(Some(leader_id), now);
+                    self.leader_suspected = None;
+                    self.initial_election_at = None;
+                    println!(
+                        "Node #{} recognizes node #{leader_id} as Matchmaster",
+                        my_info.node_id
+                    );
+                }
             }
         }
     }
@@ -521,6 +626,40 @@ impl ShardServer {
                 crashed_node,
             } => {
                 self.handle_sector_takeover(sector, crashed_node).await;
+            }
+            ShardMeshMessage::Election { candidate_id } => {
+                let now = Instant::now();
+                let alive = self.membership.alive_member_ids();
+                let actions =
+                    self.bully
+                        .on_election(candidate_id, &alive, &self.excluded_leaders, now);
+                self.apply_bully_actions(actions, now).await;
+            }
+            ShardMeshMessage::Answer { responder_id } => {
+                self.bully
+                    .on_answer(responder_id, &self.excluded_leaders, Instant::now());
+            }
+            ShardMeshMessage::Coordinator {
+                leader_id,
+                tcp_addr,
+                udp_addr,
+            } => {
+                let now = Instant::now();
+                // Ensure newly announced leader is known in our membership table.
+                if self.membership.member(leader_id).is_none() {
+                    self.membership.upsert_member(ClusterNodeInfo {
+                        node_id: leader_id,
+                        role: NodeRole::Matchmaster,
+                        sector: SectorId::SectorA,
+                        udp_addr,
+                        tcp_addr,
+                    });
+                }
+                let alive = self.membership.alive_member_ids();
+                let actions =
+                    self.bully
+                        .on_coordinator(leader_id, &alive, &self.excluded_leaders, now);
+                self.apply_bully_actions(actions, now).await;
             }
         }
     }
@@ -1007,5 +1146,103 @@ mod tests {
                 sector: SectorId::SectorA,
             }
         );
+    }
+
+    async fn drain_mesh(server: &mut ShardServer) {
+        while let Ok(ev) = server.mesh_rx.try_recv() {
+            server.handle_mesh_event(ev).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bully_election_elects_highest_handles_crash_and_rejoin() {
+        let (mut n1, _info1) =
+            spawn_test_node_with_role(1, SectorId::SectorA, NodeRole::Worker).await;
+        let (mut n2, info2) =
+            spawn_test_node_with_role(2, SectorId::SectorB, NodeRole::Worker).await;
+        let (mut n3, info3) =
+            spawn_test_node_with_role(3, SectorId::SectorB, NodeRole::Worker).await;
+
+        n1.mesh.ensure_connected(info2.clone()).await;
+        n1.mesh.ensure_connected(info3.clone()).await;
+        n2.mesh.ensure_connected(info3.clone()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while n1.mesh.connected_peers().await.len() < 2
+            || n2.mesh.connected_peers().await.len() < 2
+            || n3.mesh.connected_peers().await.len() < 2
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+
+        drain_mesh(&mut n1).await;
+        drain_mesh(&mut n2).await;
+        drain_mesh(&mut n3).await;
+
+        // 1. Lowest node initiates election -> Node 3 wins and all recognize Node 3.
+        let now = Instant::now();
+        n1.start_bully_election(now).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while n1.membership.leader_id != Some(3)
+            || n2.membership.leader_id != Some(3)
+            || n3.membership.leader_id != Some(3)
+        {
+            drain_mesh(&mut n1).await;
+            drain_mesh(&mut n2).await;
+            drain_mesh(&mut n3).await;
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Node 3 was not elected"
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(n3.self_info.read().await.role, NodeRole::Matchmaster);
+
+        // Drain any duplicate Coordinator(3) sent concurrently during round 1 before simulating crash.
+        time::sleep(Duration::from_millis(40)).await;
+        drain_mesh(&mut n1).await;
+        drain_mesh(&mut n2).await;
+        drain_mesh(&mut n3).await;
+
+        // 2. Node 3 crashes (missed heartbeats >= 1500 ms) -> Node 2 promotes itself & Node 1 updates.
+        let after_crash =
+            Instant::now() + Duration::from_millis(health_cfg::FAILURE_TIMEOUT_MS + 50);
+        n2.on_heartbeat_tick(after_crash).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while n1.membership.leader_id != Some(2) || n2.membership.leader_id != Some(2) {
+            drain_mesh(&mut n1).await;
+            drain_mesh(&mut n2).await;
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Node 2 failed to win after crash"
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(n2.self_info.read().await.role, NodeRole::Matchmaster);
+
+        // 3. Node 3 rejoins and receives Node 2's Coordinator -> bullies Node 2 out!
+        n3.handle_mesh_message(
+            2,
+            ShardMeshMessage::Coordinator {
+                leader_id: 2,
+                tcp_addr: info2.tcp_addr,
+                udp_addr: info2.udp_addr,
+            },
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while n1.membership.leader_id != Some(3) || n2.membership.leader_id != Some(3) {
+            drain_mesh(&mut n1).await;
+            drain_mesh(&mut n2).await;
+            drain_mesh(&mut n3).await;
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Node 3 failed to reclaim leadership"
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(n3.self_info.read().await.role, NodeRole::Matchmaster);
+        assert_eq!(n2.self_info.read().await.role, NodeRole::Worker);
     }
 }
