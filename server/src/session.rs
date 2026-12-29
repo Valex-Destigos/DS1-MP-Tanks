@@ -62,6 +62,11 @@ impl ClientRegistry {
         self.sessions.is_empty()
     }
 
+    #[must_use]
+    pub fn contains(&self, addr: &SocketAddr) -> bool {
+        self.sessions.contains_key(addr)
+    }
+
     /// Looks up an existing session or inserts a new one via `spawn_tank`.
     /// Returns `(&mut ClientSession, joined)` where `joined` is `true` on first contact.
     pub fn get_or_insert_with(

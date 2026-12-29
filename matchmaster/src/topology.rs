@@ -482,18 +482,31 @@ impl ClusterMembership {
         crashed.into_iter().collect()
     }
 
+    /// Returns all active `(region_id, primary_node_id, udp_addr)` entries owned by alive
+    /// primary nodes, ordered deterministically by [`RegionId`].
+    #[must_use]
+    pub fn active_region_endpoints(&self) -> Vec<(RegionId, NodeId, SocketAddr)> {
+        self.assignments
+            .values()
+            .filter_map(|assignment| {
+                if self.is_alive(assignment.primary) {
+                    self.member(assignment.primary)
+                        .map(|m| (assignment.region.id, assignment.primary, m.udp_addr))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Returns an active `(region_id, udp_addr)` owned by an alive primary node,
     /// picking the lowest [`RegionId`] deterministically for standby redirects.
     #[must_use]
     pub fn any_active_region_endpoint(&self) -> Option<(RegionId, SocketAddr)> {
-        for assignment in self.assignments.values() {
-            if self.is_alive(assignment.primary)
-                && let Some(member) = self.member(assignment.primary)
-            {
-                return Some((assignment.region.id, member.udp_addr));
-            }
-        }
-        None
+        self.active_region_endpoints()
+            .into_iter()
+            .next()
+            .map(|(region_id, _, udp_addr)| (region_id, udp_addr))
     }
 
     /// Picks a distinct alive backup node for every assigned region.

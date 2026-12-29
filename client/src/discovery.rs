@@ -1,7 +1,9 @@
 //! Client-side UDP multicast discovery probe for locating active shard workers.
 
 use crate::config::net;
-use protocol::{ClusterNodeInfo, DEFAULT_REGION_A, DiscoveryPacket, DiscoveryRequester, NodeId};
+use protocol::{
+    ClusterNodeInfo, DEFAULT_REGION_A, DiscoveryPacket, DiscoveryRequester, NodeId, NodeRole,
+};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::BTreeMap;
 use std::io;
@@ -64,12 +66,15 @@ pub fn discover_shards(
     Ok(discovered.into_values().collect())
 }
 
-/// Chooses the preferred entry shard from discovered nodes (preferring `DEFAULT_REGION_A`, then lowest active region).
+/// Chooses the preferred entry shard from discovered nodes:
+/// prefers the active Matchmaster so new joins are distributed round-robin across regions,
+/// falling back to `DEFAULT_REGION_A`, then any active non-standby shard.
 #[must_use]
 pub fn select_initial_shard(nodes: &[ClusterNodeInfo]) -> Option<&ClusterNodeInfo> {
     nodes
         .iter()
-        .find(|n| n.initial_region == DEFAULT_REGION_A)
+        .find(|n| n.role == NodeRole::Matchmaster)
+        .or_else(|| nodes.iter().find(|n| n.initial_region == DEFAULT_REGION_A))
         .or_else(|| nodes.iter().find(|n| n.initial_region != 0))
         .or_else(|| nodes.first())
 }
@@ -105,10 +110,16 @@ mod tests {
     }
 
     #[test]
-    fn select_initial_shard_prefers_default_region_a() {
+    fn select_initial_shard_prefers_matchmaster_then_default_region_a() {
         let b = node(2, DEFAULT_REGION_B, 25566);
         let a = node(1, DEFAULT_REGION_A, 25565);
+        let mut master_b = b.clone();
+        master_b.role = NodeRole::Matchmaster;
 
+        assert_eq!(
+            select_initial_shard(&[a.clone(), master_b.clone()]),
+            Some(&master_b)
+        );
         assert_eq!(select_initial_shard(&[b.clone(), a.clone()]), Some(&a));
         assert_eq!(select_initial_shard(std::slice::from_ref(&b)), Some(&b));
         assert_eq!(select_initial_shard(&[]), None);

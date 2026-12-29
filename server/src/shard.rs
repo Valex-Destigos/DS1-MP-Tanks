@@ -140,6 +140,8 @@ pub struct ShardServer {
     pending_migration: Option<PendingMigration>,
     /// Whether the Matchmaster should continue automatic even-load rebalancing after topology changes.
     rebalance_needed: bool,
+    /// Round-robin cursor used to spread newly joining clients evenly across active regions/shards.
+    next_join_region_cursor: usize,
     /// Fault-injection hook (compiled only in unit/integration tests).
     #[cfg(test)]
     fault_mode: ByzantineFaultMode,
@@ -225,6 +227,7 @@ impl ShardServer {
             pending_cross_checks: HashMap::new(),
             pending_migration: None,
             rebalance_needed: false,
+            next_join_region_cursor: 0,
             #[cfg(test)]
             fault_mode: ByzantineFaultMode::None,
         })
@@ -390,16 +393,15 @@ impl ShardServer {
         if self.reply_if_recently_redirected(addr).await {
             return;
         }
-        if self.redirect_if_standby(addr).await {
-            return;
-        }
         let now = Instant::now();
-        let primary_region = self.primary_region_obj().await;
+        let Some(spawn_region) = self.route_new_client_round_robin(addr, now).await else {
+            return;
+        };
         let world = &mut self.world;
         let tank_regions = &mut self.tank_regions;
         let (session, joined) = self.clients.get_or_insert_with(addr, now, || {
-            let id = world.spawn_tank_in_region(&primary_region);
-            tank_regions.insert(id, primary_region.id);
+            let id = world.spawn_tank_in_region(&spawn_region);
+            tank_regions.insert(id, spawn_region.id);
             id
         });
 
@@ -413,7 +415,7 @@ impl ShardServer {
             .tank_regions
             .get(&tank_id)
             .copied()
-            .unwrap_or(primary_region.id);
+            .unwrap_or(spawn_region.id);
         self.send_packet(&Packet::AssignTank { tank_id, region_id }, addr)
             .await;
         self.send_region_layout_to(addr).await;
@@ -450,9 +452,6 @@ impl ShardServer {
         if self.reply_if_recently_redirected(addr).await {
             return;
         }
-        if self.redirect_if_standby(addr).await {
-            return;
-        }
 
         let now = Instant::now();
         // If a handed-off client sends Input before ResumeTank arrives, bind to its imported tank.
@@ -461,12 +460,14 @@ impl ShardServer {
             self.clients.insert_transferred(addr, tank_id, now);
         }
 
-        let primary_region = self.primary_region_obj().await;
+        let Some(spawn_region) = self.route_new_client_round_robin(addr, now).await else {
+            return;
+        };
         let world = &mut self.world;
         let tank_regions = &mut self.tank_regions;
         let (session, joined) = self.clients.get_or_insert_with(addr, now, || {
-            let id = world.spawn_tank_in_region(&primary_region);
-            tank_regions.insert(id, primary_region.id);
+            let id = world.spawn_tank_in_region(&spawn_region);
+            tank_regions.insert(id, spawn_region.id);
             id
         });
 
@@ -481,11 +482,77 @@ impl ShardServer {
                 .tank_regions
                 .get(&tank_id)
                 .copied()
-                .unwrap_or(primary_region.id);
+                .unwrap_or(spawn_region.id);
             self.send_packet(&Packet::AssignTank { tank_id, region_id }, addr)
                 .await;
             self.send_region_layout_to(addr).await;
         }
+    }
+
+    /// Routes a newly arriving client round-robin across active regions/shards when this node
+    /// is the Matchmaster (redirecting remote assignments via `RedirectShard`), or across local
+    /// owned regions on workers. Returns `Some(region)` to spawn locally or `None` if redirected.
+    async fn route_new_client_round_robin(
+        &mut self,
+        addr: SocketAddr,
+        now: Instant,
+    ) -> Option<Region> {
+        if self.clients.contains(&addr) || self.pending_clients.values().any(|a| *a == addr) {
+            return Some(self.primary_region_obj().await);
+        }
+
+        let my_info = self.self_info.read().await.clone();
+        if my_info.role == NodeRole::Matchmaster {
+            let endpoints = self.membership.active_region_endpoints();
+            if !endpoints.is_empty() {
+                let idx = self.next_join_region_cursor % endpoints.len();
+                self.next_join_region_cursor = self.next_join_region_cursor.wrapping_add(1);
+                let (region_id, target_node_id, target_udp_addr) = endpoints[idx];
+
+                if target_node_id == my_info.node_id && self.owned_regions.contains(&region_id) {
+                    return Some(
+                        self.membership
+                            .region(region_id)
+                            .unwrap_or_else(|| sector::default_region_for_id(region_id)),
+                    );
+                }
+
+                self.recent_redirects.insert(
+                    addr,
+                    RedirectRecord {
+                        tank_id: 0,
+                        new_udp_addr: target_udp_addr,
+                        region_id,
+                        expires_at: now + self.client_timeout,
+                    },
+                );
+                let redirect = Packet::RedirectShard {
+                    tank_id: 0,
+                    new_udp_addr: target_udp_addr,
+                    region_id,
+                };
+                self.send_packet(&redirect, addr).await;
+                self.send_region_layout_to(addr).await;
+                return None;
+            }
+        }
+
+        if self.redirect_if_standby(addr).await {
+            return None;
+        }
+
+        let mut owned: Vec<RegionId> = self.owned_regions.iter().copied().collect();
+        owned.sort_unstable();
+        if owned.is_empty() {
+            return Some(self.primary_region_obj().await);
+        }
+        let region_id = owned[self.next_join_region_cursor % owned.len()];
+        self.next_join_region_cursor = self.next_join_region_cursor.wrapping_add(1);
+        Some(
+            self.membership
+                .region(region_id)
+                .unwrap_or_else(|| sector::default_region_for_id(region_id)),
+        )
     }
 
     async fn reply_if_recently_redirected(&mut self, addr: SocketAddr) -> bool {
@@ -4242,5 +4309,117 @@ mod tests {
         loads.sort_unstable();
         assert_eq!(loads, vec![1, 1, 2]);
         let _ = info4;
+    }
+
+    #[tokio::test]
+    async fn matchmaster_assigns_joining_clients_round_robin_across_regions() {
+        let (mut worker_a, info_a) =
+            spawn_test_node_with_role(1, DEFAULT_REGION_A, NodeRole::Worker).await;
+        let (mut master_b, info_b) =
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Matchmaster).await;
+
+        worker_a.mesh.ensure_connected(info_b.clone()).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while worker_a.mesh.connected_peers().await.is_empty()
+            || master_b.mesh.connected_peers().await.is_empty()
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while master_b.membership.active_region_endpoints().len() < 2
+            || worker_a.membership.leader_id != Some(2)
+        {
+            drain_mesh(&mut master_b).await;
+            drain_mesh(&mut worker_a).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let c1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let c2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let c3 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let c4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; net::RECV_BUF_SIZE];
+
+        // Client 1 -> Matchmaster assigns Region #1 (redirects to worker_a).
+        master_b
+            .handle_join(c1.local_addr().unwrap(), "P1".to_owned())
+            .await;
+        let (len, _) = time::timeout(Duration::from_secs(1), c1.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            protocol::deserialize_packet(&buf[..len]).unwrap(),
+            Packet::RedirectShard {
+                tank_id: 0,
+                new_udp_addr: info_a.udp_addr,
+                region_id: DEFAULT_REGION_A,
+            }
+        );
+        // Retransmitted Join from Client 1 gets the same redirect without advancing cursor!
+        master_b
+            .handle_join(c1.local_addr().unwrap(), "P1".to_owned())
+            .await;
+        // Client 1 follows redirect to worker_a -> spawns in Region #1 (left side).
+        worker_a
+            .handle_join(c1.local_addr().unwrap(), "P1".to_owned())
+            .await;
+
+        // Client 2 -> Matchmaster assigns Region #2 locally (spawns on master_b, right side).
+        master_b
+            .handle_join(c2.local_addr().unwrap(), "P2".to_owned())
+            .await;
+        let (len, _) = time::timeout(Duration::from_secs(1), c2.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            protocol::deserialize_packet(&buf[..len]).unwrap(),
+            Packet::AssignTank {
+                region_id: DEFAULT_REGION_B,
+                ..
+            }
+        ));
+
+        // Client 3 -> redirects to worker_a (Region #1, second left corner).
+        master_b
+            .handle_join(c3.local_addr().unwrap(), "P3".to_owned())
+            .await;
+        let (len, _) = time::timeout(Duration::from_secs(1), c3.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            protocol::deserialize_packet(&buf[..len]).unwrap(),
+            Packet::RedirectShard {
+                tank_id: 0,
+                new_udp_addr: info_a.udp_addr,
+                region_id: DEFAULT_REGION_A,
+            }
+        );
+        worker_a
+            .handle_join(c3.local_addr().unwrap(), "P3".to_owned())
+            .await;
+
+        // Client 4 -> spawns locally on master_b (Region #2, second right corner).
+        master_b
+            .handle_join(c4.local_addr().unwrap(), "P4".to_owned())
+            .await;
+
+        assert_eq!(worker_a.world.tanks().count(), 2);
+        assert_eq!(master_b.world.tanks().count(), 2);
+        let mut all_spawns: Vec<(i32, i32)> = worker_a
+            .world
+            .tanks()
+            .chain(master_b.world.tanks())
+            .map(|t| (t.pos.x.round() as i32, t.pos.y.round() as i32))
+            .collect();
+        all_spawns.sort_unstable();
+        assert_eq!(
+            all_spawns,
+            vec![(180, 220), (180, 1180), (1820, 220), (1820, 1180)]
+        );
     }
 }

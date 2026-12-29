@@ -70,7 +70,7 @@ DS1 MP Tanks is a distributed 2D multiplayer tank game written in Rust (2024 edi
 - **Protocol (`DiscoveryPacket`)**:
   - On startup, a server sends `Probe { requester: Server(self_info) }` and an immediate `Announce(self_info)`, then repeats `Announce` every `1000 ms`.
   - Any server receiving a `Probe` records the sender (if it is a server) and replies unicast with `Response { nodes }` containing itself and all known peers in its `ClusterDirectory`.
-  - Clients send `Probe { requester: Client }` every `300 ms` up to `1200 ms`, preferring a shard owning `DEFAULT_REGION_A` (`1`), else any active non-standby shard, else falling back to `127.0.0.1:25565` (or explicit CLI address).
+  - Clients send `Probe { requester: Client }` every `300 ms` up to `1200 ms`, preferring the active **Matchmaster** (which distributes new joins round-robin across all active regions/shards via `RedirectShard`), else `DEFAULT_REGION_A` (`1`), else any active non-standby shard, else falling back to `127.0.0.1:25565` (or explicit CLI address).
 - **Connection loop & dead-peer eviction**:
   - Every `500 ms`, `ShardServer::connect_discovered_peers` calls `mesh.ensure_connected(peer)` for entries in `ClusterDirectory`.
   - When a peer crashes (`handle_worker_crash`, leader crash detection) or disconnects (`PeerDisconnected`), it is removed from `ClusterDirectory` so surviving nodes stop dialing a dead TCP port. When the node restarts, its new multicast `Probe`/`Announce` immediately re-registers and reconnects it.
@@ -404,7 +404,7 @@ cargo test --workspace
 cargo build --release --workspace
 ```
 
-The workspace test suite contains **82 unit and async integration tests** across all 6 crates (using ephemeral `127.0.0.1:0` sockets and isolated multicast ports) covering serialization, deterministic physics, flood-fill power-up spawning, 2D ghost/handoff geometry, bridge-ghost handoff races, multicast discovery, heartbeat crash failover, Bully election & rejoin, total-order sequencing & NACK/ACK recovery, Byzantine equivocation/tampering proof & replacement, live `split`/`merge`/`move` migrations, automatic region-count rebalancing, client camera/interpolation, and debug telemetry aggregation.
+The workspace test suite contains **83 unit and async integration tests** across all 6 crates (using ephemeral `127.0.0.1:0` sockets and isolated multicast ports) covering serialization, deterministic physics, flood-fill power-up spawning, 2D ghost/handoff geometry, bridge-ghost handoff races, multicast discovery, heartbeat crash failover, Bully election & rejoin, total-order sequencing & NACK/ACK recovery, Byzantine equivocation/tampering proof & replacement, live `split`/`merge`/`move` migrations, automatic region-count rebalancing, client camera/interpolation, and debug telemetry aggregation.
 
 ### CLI Options
 
