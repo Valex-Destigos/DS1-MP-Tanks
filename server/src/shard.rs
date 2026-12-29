@@ -62,6 +62,14 @@ impl PendingMigration {
             }
         }
     }
+
+    fn involves(&self, node_id: NodeId) -> bool {
+        match self {
+            Self::Split(p) => p.source_node == node_id || p.target_node == node_id,
+            Self::Merge(p) => p.absorbed_node == node_id || p.survivor_node == node_id,
+            Self::Move(p) => p.source_node == node_id || p.target_node == node_id,
+        }
+    }
 }
 
 /// Optional fault-injection mode for testing Byzantine coordinator detection.
@@ -130,6 +138,8 @@ pub struct ShardServer {
     pending_cross_checks: HashMap<(NodeId, u64), (SequencedEvent, SignedEventReceipt)>,
     /// Live split/merge/move migration awaiting `RegionTransferAck` on the Matchmaster.
     pending_migration: Option<PendingMigration>,
+    /// Whether the Matchmaster should continue automatic even-load rebalancing after topology changes.
+    rebalance_needed: bool,
     /// Fault-injection hook (compiled only in unit/integration tests).
     #[cfg(test)]
     fault_mode: ByzantineFaultMode,
@@ -214,6 +224,7 @@ impl ShardServer {
             byzantine: ByzantineDetector::new(),
             pending_cross_checks: HashMap::new(),
             pending_migration: None,
+            rebalance_needed: false,
             #[cfg(test)]
             fault_mode: ByzantineFaultMode::None,
         })
@@ -542,9 +553,15 @@ impl ShardServer {
                 self.health.register_peer(peer_id, now);
                 self.health.record_response(peer_id, now);
 
-                let my_role = self.self_info.read().await.role;
-                if my_role == NodeRole::Matchmaster {
+                let my_info = self.self_info.read().await.clone();
+                if my_info.role == NodeRole::Matchmaster {
                     self.broadcast_topology().await;
+                    // Only rebalance immediately if the joining peer will not bully us out of
+                    // leadership; higher-ID nodes rebalance right after reclaiming Matchmaster.
+                    if peer_id < my_info.node_id {
+                        self.rebalance_needed = true;
+                        self.maybe_auto_rebalance().await;
+                    }
                 } else if peer_role == NodeRole::Matchmaster {
                     self.membership.leader_id = Some(peer_id);
                     self.health.set_leader(Some(peer_id), now);
@@ -655,6 +672,8 @@ impl ShardServer {
                             self.handle_worker_crash(crashed_id).await;
                         }
                     }
+                    self.rebalance_needed = true;
+                    self.maybe_auto_rebalance().await;
                 }
                 BullyAction::BroadcastCoordinator { leader_id } => {
                     let latest = self.self_info.read().await.clone();
@@ -668,6 +687,8 @@ impl ShardServer {
                 BullyAction::RecognizeLeader { leader_id } => {
                     if leader_id != my_info.node_id {
                         self.self_info.write().await.role = NodeRole::Worker;
+                        self.pending_migration = None;
+                        self.rebalance_needed = false;
                     }
                     self.membership.leader_id = Some(leader_id);
                     self.health.set_leader(Some(leader_id), now);
@@ -688,6 +709,12 @@ impl ShardServer {
             health_cfg::FAILURE_TIMEOUT_MS
         );
         self.sequencer.remove_worker(crashed_id);
+        if self
+            .pending_migration
+            .is_some_and(|pending| pending.involves(crashed_id))
+        {
+            self.pending_migration = None;
+        }
         let my_id = self.self_info.read().await.node_id;
         let reassigned = self.membership.reassign_failed_node(crashed_id);
         for assignment in &reassigned {
@@ -707,6 +734,8 @@ impl ShardServer {
             }
         }
         self.broadcast_topology().await;
+        self.rebalance_needed = true;
+        self.maybe_auto_rebalance().await;
     }
 
     async fn broadcast_to_non_excluded(&self, msg: &ShardMeshMessage) {
@@ -1045,6 +1074,7 @@ impl ShardServer {
             } => {
                 self.handle_region_transfer(region, tanks, bullets, client_routes, epoch)
                     .await;
+                self.maybe_auto_rebalance().await;
             }
             ShardMeshMessage::RegionTransferAck {
                 region_id,
@@ -1053,6 +1083,7 @@ impl ShardServer {
             } => {
                 self.handle_region_transfer_ack(region_id, new_owner, epoch)
                     .await;
+                self.maybe_auto_rebalance().await;
             }
             ShardMeshMessage::Election { candidate_id } => {
                 let now = Instant::now();
@@ -1977,6 +2008,38 @@ impl ShardServer {
         Ok(plan)
     }
 
+    /// Automatically initiates a live region `move` on the Matchmaster whenever automatic
+    /// rebalancing is active and alive server region counts differ by 2 or more (`max - min >= 2`).
+    async fn maybe_auto_rebalance(&mut self) {
+        if !self.rebalance_needed {
+            return;
+        }
+        let my_info = self.self_info.read().await.clone();
+        if my_info.role != NodeRole::Matchmaster
+            || self.pending_migration.is_some()
+            || self.bully.is_in_progress()
+        {
+            return;
+        }
+        let Some(plan) = self.membership.next_rebalance_move() else {
+            self.rebalance_needed = false;
+            return;
+        };
+        let peers = self.mesh.connected_peers().await;
+        let is_reachable =
+            |id: NodeId| id == my_info.node_id || peers.iter().any(|p| p.node_id == id);
+        if !is_reachable(plan.source_node) || !is_reachable(plan.target_node) {
+            return;
+        }
+        println!(
+            "Auto-rebalancing Region #{} from node #{} -> node #{} (epoch {})",
+            plan.region.id, plan.source_node, plan.target_node, plan.next_epoch
+        );
+        let _ = self
+            .request_move_region(plan.region.id, plan.target_node)
+            .await;
+    }
+
     async fn ensure_matchmaster_for_migration(&self) -> Result<(), String> {
         let info = self.self_info.read().await.clone();
         if info.role != NodeRole::Matchmaster {
@@ -2037,6 +2100,26 @@ impl ShardServer {
                     })
                     .map(|t| t.id)
                     .collect();
+
+                if target_node == my_id {
+                    self.owned_regions.insert(new_region.id);
+                    for tid in tank_ids {
+                        self.tank_regions.insert(tid, new_region.id);
+                        if let Some(addr) = self.clients.addr_for_tank(tid) {
+                            self.send_packet(
+                                &Packet::AssignTank {
+                                    tank_id: tid,
+                                    region_id: new_region.id,
+                                },
+                                addr,
+                            )
+                            .await;
+                        }
+                    }
+                    self.send_transfer_ack(new_region.id, my_id, epoch).await;
+                    return;
+                }
+
                 let bullets = self.world.drain_bullets_in_rect(new_region.bounds);
                 let (tanks, client_routes) = self
                     .extract_and_redirect_tanks(&tank_ids, new_region.id, target_node, now)
@@ -3957,14 +4040,27 @@ mod tests {
             time::sleep(Duration::from_millis(15)).await;
         }
 
-        // Drain briefly and verify NO oscillation/spam and NO Byzantine exclusion!
-        time::sleep(Duration::from_millis(60)).await;
+        // Drain briefly and verify NO oscillation/spam, NO Byzantine exclusion, and automatic
+        // rebalancing restores Region #2 back to restarted Node #2 ([2, 0] -> [1, 1])!
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !n2_restarted.owned_regions.contains(&DEFAULT_REGION_B)
+            || n1.owned_regions.contains(&DEFAULT_REGION_B)
+        {
+            drain_mesh(&mut n1).await;
+            drain_mesh(&mut n2_restarted).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        time::sleep(Duration::from_millis(40)).await;
         drain_mesh(&mut n1).await;
         drain_mesh(&mut n2_restarted).await;
         assert!(n1.excluded_leaders.is_empty());
         assert!(n2_restarted.excluded_leaders.is_empty());
         assert_eq!(n2_restarted.last_committed_event_seq, 1);
-        assert!(n2_restarted.owned_regions.is_empty());
+        assert_eq!(n1.owned_regions.len(), 1);
+        assert!(n1.owned_regions.contains(&DEFAULT_REGION_A));
+        assert_eq!(n2_restarted.owned_regions.len(), 1);
+        assert!(n2_restarted.owned_regions.contains(&DEFAULT_REGION_B));
 
         // Next event sequenced by restarted Node #2 must get seq=2 (NOT seq=1!) and NOT trigger Byzantine!
         n2_restarted
@@ -4010,5 +4106,131 @@ mod tests {
         .await;
         assert_eq!(n1.self_info.read().await.role, NodeRole::Matchmaster);
         assert!(!n1.bully.is_in_progress());
+    }
+
+    #[tokio::test]
+    async fn auto_rebalance_claims_region_for_new_server_and_redistributes_on_crash_and_rejoin() {
+        // Start with 3 servers (#10 Master/R1, #2 Worker/R2, #3 Standby).
+        let (mut m, info_m) =
+            spawn_test_node_with_role(10, DEFAULT_REGION_A, NodeRole::Matchmaster).await;
+        let (mut n2, info2) =
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Worker).await;
+        let (mut n3, info3) = spawn_test_node_with_role(3, 0, NodeRole::Worker).await;
+
+        n2.mesh.ensure_connected(info_m.clone()).await;
+        n3.mesh.ensure_connected(info_m.clone()).await;
+        n3.mesh.ensure_connected(info2.clone()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while m.mesh.connected_peers().await.len() < 2
+            || n2.mesh.connected_peers().await.len() < 2
+            || n3.mesh.connected_peers().await.len() < 2
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while m.membership.standby_nodes() != vec![3]
+            || n2.membership.leader_id != Some(10)
+            || n3.membership.leader_id != Some(10)
+        {
+            drain_mesh(&mut m).await;
+            drain_mesh(&mut n2).await;
+            drain_mesh(&mut n3).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 1. Slice 2 -> 4 regions across 3 servers:
+        //    First split uses Standby #3; second split has no Standby left so it picks
+        //    the least-loaded alive server -> loads become [2, 1, 1].
+        let s1 = m
+            .request_split_region(DEFAULT_REGION_A, SplitAxis::Y, None, None)
+            .await
+            .unwrap();
+        assert_eq!(s1.target_node, 3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while m.membership.topology_epoch < s1.next_epoch {
+            drain_mesh(&mut m).await;
+            drain_mesh(&mut n2).await;
+            drain_mesh(&mut n3).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let s2 = m
+            .request_split_region(DEFAULT_REGION_B, SplitAxis::Y, None, None)
+            .await
+            .unwrap();
+        let overloaded_id = s2.target_node;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while m.membership.topology_epoch < s2.next_epoch {
+            drain_mesh(&mut m).await;
+            drain_mesh(&mut n2).await;
+            drain_mesh(&mut n3).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(m.membership.regions().len(), 4);
+        assert_eq!(m.membership.owned_region_count(overloaded_id), 2);
+
+        // 2. Add a 4th server (#4): auto-rebalance automatically moves 1 region from the
+        //    2-region server onto #4 so every server owns exactly 1 region ([1, 1, 1, 1])!
+        let (mut n4, info4) = spawn_test_node_with_role(4, 0, NodeRole::Worker).await;
+        n4.mesh.ensure_connected(info_m.clone()).await;
+        n4.mesh.ensure_connected(info2.clone()).await;
+        n4.mesh.ensure_connected(info3.clone()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while m.membership.owned_region_count(4) != 1
+            || m.membership.owned_region_count(overloaded_id) != 1
+            || n4.owned_regions.len() != 1
+        {
+            drain_mesh(&mut m).await;
+            drain_mesh(&mut n2).await;
+            drain_mesh(&mut n3).await;
+            drain_mesh(&mut n4).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        for id in [10, 2, 3, 4] {
+            assert_eq!(m.membership.owned_region_count(id), 1);
+        }
+
+        // 3. Add a 5th server (#5) when servers > regions (5 > 4) -> stays in Standby (0 regions).
+        let (mut n5, _info5) = spawn_test_node_with_role(5, 0, NodeRole::Worker).await;
+        n5.mesh.ensure_connected(info_m.clone()).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while m.membership.member(5).is_none() || n5.membership.leader_id != Some(10) {
+            drain_mesh(&mut m).await;
+            drain_mesh(&mut n5).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(m.membership.standby_nodes(), vec![5]);
+        assert!(n5.owned_regions.is_empty());
+
+        // 4. Crash #5 (standby) and #4 (active) -> 4 regions across 3 servers -> evenly [2, 1, 1].
+        drop(n5);
+        drop(n4);
+        let future = Instant::now() + Duration::from_millis(health_cfg::FAILURE_TIMEOUT_MS + 50);
+        m.health.record_response(info2.node_id, future);
+        m.health.record_response(info3.node_id, future);
+        m.on_heartbeat_tick(future).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while m.membership.next_rebalance_move().is_some() {
+            drain_mesh(&mut m).await;
+            drain_mesh(&mut n2).await;
+            drain_mesh(&mut n3).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        let mut loads: Vec<usize> = [10, 2, 3]
+            .into_iter()
+            .map(|id| m.membership.owned_region_count(id))
+            .collect();
+        loads.sort_unstable();
+        assert_eq!(loads, vec![1, 1, 2]);
+        let _ = info4;
     }
 }
