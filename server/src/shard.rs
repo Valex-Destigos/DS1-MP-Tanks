@@ -570,6 +570,7 @@ impl ShardServer {
             }
             MeshEvent::PeerDisconnected(node_id) => {
                 println!("ShardMesh disconnected from node #{node_id}");
+                self.directory.write().await.remove(&node_id);
             }
             MeshEvent::Message { from, msg } => self.handle_mesh_message(from, *msg).await,
         }
@@ -607,6 +608,7 @@ impl ShardServer {
                 );
                 self.leader_suspected = Some(suspected_id);
                 self.membership.mark_crashed(suspected_id);
+                self.directory.write().await.remove(&suspected_id);
                 self.start_bully_election(now).await;
             }
         }
@@ -709,6 +711,7 @@ impl ShardServer {
             health_cfg::FAILURE_TIMEOUT_MS
         );
         self.sequencer.remove_worker(crashed_id);
+        self.directory.write().await.remove(&crashed_id);
         if self
             .pending_migration
             .is_some_and(|pending| pending.involves(crashed_id))
@@ -3924,10 +3927,17 @@ mod tests {
             time::sleep(Duration::from_millis(15)).await;
         }
 
-        // 1. Only worker_b crashes -> Standby #3 takes over Region #2 (NOT active Matchmaster #10!).
+        // 1. Only worker_b crashes -> Standby #3 takes over Region #2 (NOT active Matchmaster #10!),
+        // and the crashed worker is evicted from the discovery directory so reconnects stop.
+        master
+            .directory
+            .write()
+            .await
+            .insert(info_b.node_id, info_b.clone());
         let future = Instant::now() + Duration::from_millis(health_cfg::FAILURE_TIMEOUT_MS + 50);
         master.health.record_response(info_s.node_id, future);
         master.on_heartbeat_tick(future).await;
+        assert!(!master.directory.read().await.contains_key(&info_b.node_id));
 
         assert_eq!(
             master.membership.primary_for(DEFAULT_REGION_B),
