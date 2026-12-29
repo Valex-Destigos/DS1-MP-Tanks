@@ -180,10 +180,14 @@ pub fn verify_accusation(
 }
 
 /// Tracks signed receipts seen from Matchmasters and detects equivocation or tampering.
+///
+/// Receipts are keyed by `(leader_id, leader_public_key, ...)` so an honest node restarting
+/// with a fresh Ed25519 identity cannot collide with pre-restart receipts, while equivocation
+/// under the same keypair is still caught and cryptographically proven.
 #[derive(Debug, Default)]
 pub struct ByzantineDetector {
-    receipts_by_seq: BTreeMap<(NodeId, u64), SignedEventReceipt>,
-    seq_by_event_id: HashMap<(NodeId, EventId), u64>,
+    receipts_by_seq: BTreeMap<(NodeId, [u8; 32], u64), SignedEventReceipt>,
+    seq_by_event_id: HashMap<(NodeId, [u8; 32], EventId), u64>,
     excluded_leaders: HashSet<NodeId>,
 }
 
@@ -228,7 +232,7 @@ impl ByzantineDetector {
             )));
         }
 
-        self.check_and_record_receipt(*receipt)
+        self.check_and_record_receipt(*leader_key, *receipt)
     }
 
     /// Validates a peer worker's cross-check receipt and checks for equivocation against
@@ -249,14 +253,15 @@ impl ByzantineDetector {
             )));
         }
 
-        self.check_and_record_receipt(check.receipt)
+        self.check_and_record_receipt(*leader_key, check.receipt)
     }
 
     fn check_and_record_receipt(
         &mut self,
+        leader_key: [u8; 32],
         receipt: SignedEventReceipt,
     ) -> Result<(), Box<(ByzantineFaultKind, ByzantineProof)>> {
-        let seq_key = (receipt.leader_id, receipt.seq);
+        let seq_key = (receipt.leader_id, leader_key, receipt.seq);
         if let Some(&existing) = self.receipts_by_seq.get(&seq_key)
             && existing.payload_digest != receipt.payload_digest
         {
@@ -269,10 +274,12 @@ impl ByzantineDetector {
             )));
         }
 
-        let ev_key = (receipt.leader_id, receipt.event_id);
+        let ev_key = (receipt.leader_id, leader_key, receipt.event_id);
         if let Some(&existing_seq) = self.seq_by_event_id.get(&ev_key)
             && existing_seq != receipt.seq
-            && let Some(&existing) = self.receipts_by_seq.get(&(receipt.leader_id, existing_seq))
+            && let Some(&existing) =
+                self.receipts_by_seq
+                    .get(&(receipt.leader_id, leader_key, existing_seq))
         {
             return Err(Box::new((
                 ByzantineFaultKind::ContradictorySequence,
@@ -475,5 +482,14 @@ mod tests {
             .check_ordered_event(&lkey, &ev_dup_slot, &r_dup)
             .unwrap_err();
         assert_eq!(err2.0, ByzantineFaultKind::ContradictorySequence);
+
+        // A cleanly restarted node with a brand-new Ed25519 key does not falsely collide
+        // with pre-restart receipts stored under its old key.
+        let restarted = NodeIdentity::from_seed([77u8; 32]);
+        let r_restarted = sign_event_receipt(&restarted, &ev_b);
+        assert!(
+            det.check_ordered_event(&restarted.verifying_key_bytes(), &ev_b, &r_restarted)
+                .is_ok()
+        );
     }
 }

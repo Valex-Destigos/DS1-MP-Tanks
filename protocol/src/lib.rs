@@ -458,6 +458,7 @@ pub enum ShardMeshMessage {
     TopologyUpdate {
         leader_id: NodeId,
         topology_epoch: u64,
+        last_committed_event_seq: u64,
         assignments: Vec<RegionAssignment>,
         powerups: Vec<PowerUpSnapshot>,
     },
@@ -955,6 +956,7 @@ mod tests {
             ShardMeshMessage::TopologyUpdate {
                 leader_id: 3,
                 topology_epoch: 2,
+                last_committed_event_seq: 5,
                 assignments: vec![RegionAssignment {
                     region: region_a,
                     primary: 1,

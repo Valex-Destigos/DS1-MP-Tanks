@@ -534,6 +534,9 @@ impl ShardServer {
                 );
                 let peer_id = info.node_id;
                 let peer_role = info.role;
+                if self.excluded_leaders.contains(&peer_id) {
+                    return;
+                }
                 self.peer_keys.insert(peer_id, info.verifying_key);
                 self.membership.upsert_member(info);
                 self.health.register_peer(peer_id, now);
@@ -660,7 +663,7 @@ impl ShardServer {
                         tcp_addr: latest.tcp_addr,
                         udp_addr: latest.udp_addr,
                     };
-                    self.mesh.broadcast(&msg).await;
+                    self.broadcast_to_non_excluded(&msg).await;
                 }
                 BullyAction::RecognizeLeader { leader_id } => {
                     if leader_id != my_info.node_id {
@@ -706,15 +709,25 @@ impl ShardServer {
         self.broadcast_topology().await;
     }
 
+    async fn broadcast_to_non_excluded(&self, msg: &ShardMeshMessage) {
+        let peers = self.mesh.connected_peers().await;
+        for peer in peers {
+            if !self.excluded_leaders.contains(&peer.node_id) {
+                let _ = self.mesh.send_to_node(peer.node_id, msg.clone()).await;
+            }
+        }
+    }
+
     async fn broadcast_topology(&self) {
         let leader_id = self.self_info.read().await.node_id;
         let msg = ShardMeshMessage::TopologyUpdate {
             leader_id,
             topology_epoch: self.membership.topology_epoch,
+            last_committed_event_seq: self.last_committed_event_seq,
             assignments: self.membership.assignment_infos(),
             powerups: self.world.snapshot().powerups,
         };
-        self.mesh.broadcast(&msg).await;
+        self.broadcast_to_non_excluded(&msg).await;
         self.broadcast_region_layout_to_clients().await;
     }
 
@@ -955,9 +968,13 @@ impl ShardServer {
             ShardMeshMessage::TopologyUpdate {
                 leader_id,
                 topology_epoch,
+                last_committed_event_seq,
                 assignments,
                 powerups,
             } => {
+                if self.excluded_leaders.contains(&leader_id) {
+                    return;
+                }
                 let prev_epoch = self.membership.topology_epoch;
                 let applied =
                     self.membership
@@ -968,6 +985,11 @@ impl ShardServer {
                 if self.last_committed_event_seq == 0 && !powerups.is_empty() {
                     self.world.sync_initial_powerups(&powerups);
                 }
+                // Sync global event sequence watermark so a restarted node never reuses old seq IDs.
+                self.holdback.advance_delivered_to(last_committed_event_seq);
+                self.last_committed_event_seq =
+                    self.last_committed_event_seq.max(last_committed_event_seq);
+
                 if self.health.leader_id() != Some(leader_id) {
                     self.health.set_leader(Some(leader_id), Instant::now());
                 }
@@ -976,6 +998,9 @@ impl ShardServer {
                 // Reconcile local owned_regions with the committed cluster topology so a restarted
                 // node relinquishes any former region that was already taken over by a standby.
                 let my_id = self.self_info.read().await.node_id;
+                if leader_id > my_id {
+                    self.self_info.write().await.role = NodeRole::Worker;
+                }
                 let assigned_to_me: HashSet<RegionId> = assignments
                     .iter()
                     .filter(|a| a.primary == my_id)
@@ -1047,6 +1072,17 @@ impl ShardServer {
                 udp_addr,
             } => {
                 let now = Instant::now();
+                // If an already-excluded Byzantine node keeps announcing Coordinator while we are
+                // already the active Matchmaster, ignore it so we never ping-pong elections.
+                if self.excluded_leaders.contains(&leader_id) {
+                    if self.self_info.read().await.role == NodeRole::Matchmaster
+                        || self.bully.is_in_progress()
+                    {
+                        return;
+                    }
+                    self.start_bully_election(now).await;
+                    return;
+                }
                 // Ensure newly announced leader is known in our membership table.
                 if self.membership.member(leader_id).is_none() {
                     let key = self.peer_keys.get(&leader_id).copied().unwrap_or([0u8; 32]);
@@ -3852,5 +3888,127 @@ mod tests {
         assert_eq!(master.membership.standby_nodes(), vec![2]);
         let debug_snap = restarted_b.build_debug_snapshot().await;
         assert!(debug_snap.owned_regions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restarted_master_reclaims_cleanly_without_byzantine_false_positive_or_bully_loop() {
+        let (mut n1, info1) =
+            spawn_test_node_with_role(1, DEFAULT_REGION_A, NodeRole::Worker).await;
+        let (mut n2, info2) =
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Matchmaster).await;
+
+        n1.mesh.ensure_connected(info2.clone()).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while n1.mesh.connected_peers().await.is_empty()
+            || n2.mesh.connected_peers().await.is_empty()
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while n1.membership.leader_id != Some(2) {
+            drain_mesh(&mut n1).await;
+            drain_mesh(&mut n2).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Node #2 sequences event seq=1 while it is Matchmaster; Node #1 records its receipt.
+        n2.sequence_and_broadcast(
+            EventId {
+                origin_node: 2,
+                local_seq: 1,
+            },
+            GameEvent::TankEliminated {
+                victim_id: 10,
+                killer_id: 20,
+            },
+            Instant::now(),
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while n1.last_committed_event_seq < 1 {
+            drain_mesh(&mut n1).await;
+            drain_mesh(&mut n2).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Shut down Node #2 -> Node #1 detects crash, promotes to Matchmaster, takes over Region #2.
+        drop(n2);
+        let future = Instant::now() + Duration::from_millis(health_cfg::FAILURE_TIMEOUT_MS + 50);
+        n1.on_heartbeat_tick(future).await;
+        assert_eq!(n1.self_info.read().await.role, NodeRole::Matchmaster);
+        assert!(n1.owned_regions.contains(&DEFAULT_REGION_B));
+
+        // Restart Node #2 fresh -> reconnects to Node #1, syncs seq=1, reclaims Matchmaster cleanly.
+        let (mut n2_restarted, _info2_new) =
+            spawn_test_node_with_role(2, DEFAULT_REGION_B, NodeRole::Worker).await;
+        n2_restarted.mesh.ensure_connected(info1.clone()).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while n2_restarted.self_info.read().await.role != NodeRole::Matchmaster
+            || n1.self_info.read().await.role != NodeRole::Worker
+            || n1.membership.leader_id != Some(2)
+        {
+            drain_mesh(&mut n1).await;
+            drain_mesh(&mut n2_restarted).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Drain briefly and verify NO oscillation/spam and NO Byzantine exclusion!
+        time::sleep(Duration::from_millis(60)).await;
+        drain_mesh(&mut n1).await;
+        drain_mesh(&mut n2_restarted).await;
+        assert!(n1.excluded_leaders.is_empty());
+        assert!(n2_restarted.excluded_leaders.is_empty());
+        assert_eq!(n2_restarted.last_committed_event_seq, 1);
+        assert!(n2_restarted.owned_regions.is_empty());
+
+        // Next event sequenced by restarted Node #2 must get seq=2 (NOT seq=1!) and NOT trigger Byzantine!
+        n2_restarted
+            .sequence_and_broadcast(
+                EventId {
+                    origin_node: 2,
+                    local_seq: 1,
+                },
+                GameEvent::TankEliminated {
+                    victim_id: 11,
+                    killer_id: 21,
+                },
+                Instant::now(),
+            )
+            .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while n1.last_committed_event_seq < 2 {
+            drain_mesh(&mut n1).await;
+            drain_mesh(&mut n2_restarted).await;
+            assert!(tokio::time::Instant::now() < deadline);
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(n1.excluded_leaders.is_empty());
+        assert_eq!(n1.membership.leader_id, Some(2));
+        assert_eq!(
+            n2_restarted.self_info.read().await.role,
+            NodeRole::Matchmaster
+        );
+
+        // Even if Node #1 explicitly excludes Node #2 as Byzantine, receiving Coordinator(2) while
+        // Node #1 is already Matchmaster must NOT trigger a ping-pong election loop.
+        n1.self_info.write().await.role = NodeRole::Matchmaster;
+        n1.membership.leader_id = Some(1);
+        n1.excluded_leaders.insert(2);
+        n1.handle_mesh_message(
+            2,
+            ShardMeshMessage::Coordinator {
+                leader_id: 2,
+                tcp_addr: info1.tcp_addr,
+                udp_addr: info1.udp_addr,
+            },
+        )
+        .await;
+        assert_eq!(n1.self_info.read().await.role, NodeRole::Matchmaster);
+        assert!(!n1.bully.is_in_progress());
     }
 }

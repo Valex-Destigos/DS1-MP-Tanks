@@ -217,6 +217,17 @@ impl EventHoldbackQueue {
         }
     }
 
+    /// Advances the delivered watermark to at least `committed_seq` (used when a restarted
+    /// node joins an active cluster via `TopologyUpdate` so it never re-issues old `seq` IDs).
+    pub fn advance_delivered_to(&mut self, committed_seq: u64) {
+        let target_next = committed_seq.saturating_add(1);
+        if target_next > self.next_expected_seq {
+            self.next_expected_seq = target_next;
+            self.holdback
+                .retain(|&seq, _| seq >= self.next_expected_seq);
+        }
+    }
+
     /// Returns the last contiguous delivered sequence number (`0` before any event).
     #[must_use]
     pub fn last_delivered_seq(&self) -> u64 {
