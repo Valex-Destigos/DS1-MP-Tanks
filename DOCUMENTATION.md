@@ -350,7 +350,7 @@ A dedicated OS thread (`spawn_stdin_reader`) reads stdin lines into an unbounded
   - Shards respond with `Packet::DebugShardSnap` at `30 Hz` without spawning a tank or affecting gameplay.
   - Marks a shard `STALE` if silent for `> 1.5 s`; prefers the highest `topology_epoch` assignment list when rendering regions.
 - **Display & Hotkeys (`debug/src/render.rs`, `debug/src/main.rs`)**:
-  - Left: full `2000 x 1400` arena showing all N regions, tinted handoff bands, outer ghost bounds, authoritative tanks/bullets, ghost overlays, power-ups, and obstacles.
+  - Left: full `2000 x 1400` arena showing all N regions, tinted handoff bands, authoritative tanks/bullets, ghost overlays, power-ups, and obstacles.
   - Right: live cluster telemetry panel (Matchmaster ID, epoch, shard count, Standby list, total tanks/bullets, committed `seq`, excluded Byzantine leaders, and per-node status cards).
   - Hotkeys: `G` toggle ghosts, `Z` toggle zones, `H` toggle telemetry panel, `1–9` focus a specific shard, `0` show all shards, `Esc` quit.
 

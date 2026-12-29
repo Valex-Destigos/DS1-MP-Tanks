@@ -107,7 +107,6 @@ pub mod palette {
     pub const HANDOFF_FILL: Color = Color::from_rgba(120, 210, 255, 28);
     pub const HANDOFF_LINE: Color = Color::from_rgba(120, 210, 255, 150);
     pub const SPLIT_LINE: Color = Color::from_rgba(255, 255, 255, 140);
-    pub const BULLET_GHOST_LINE: Color = Color::from_rgba(255, 220, 110, 120);
 
     pub const BULLET_AUTH: Color = Color::from_rgba(255, 224, 120, 255);
     pub const BULLET_GHOST: Color = Color::from_rgba(140, 235, 255, 185);

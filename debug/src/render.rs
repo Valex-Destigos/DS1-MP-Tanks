@@ -147,32 +147,7 @@ fn draw_zones(state: &DebugClusterState, now: Instant) {
         }
     }
 
-    // 3. Outer ghost-visibility outline for focused node (or all regions when <= 2 regions).
-    let ghost_margin = arena::HANDOFF_HALF_WIDTH + arena::GHOST_VISIBILITY_MARGIN;
-    for &(owner_id, region) in &regions {
-        let draw_ghost_box = state
-            .options
-            .focus_node
-            .map_or(regions.len() <= 2, |focus| focus == owner_id);
-        if !draw_ghost_box {
-            continue;
-        }
-        let g = region.bounds.inflated(ghost_margin);
-        let gx0 = g.min_x().max(left_wall);
-        let gy0 = g.min_y().max(top_wall);
-        let gx1 = g.max_x().min(right_wall);
-        let gy1 = g.max_y().min(bottom_wall);
-        draw_rectangle_lines(
-            gx0,
-            gy0,
-            (gx1 - gx0).max(0.0),
-            (gy1 - gy0).max(0.0),
-            2.0,
-            palette::BULLET_GHOST_LINE,
-        );
-    }
-
-    // 4. Region title badges inside every active region.
+    // 3. Region title badges inside every active region.
     for &(owner_id, region) in &regions {
         let b = region.bounds;
         let rx0 = b.min_x().max(left_wall);
