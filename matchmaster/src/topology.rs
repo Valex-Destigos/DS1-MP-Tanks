@@ -187,8 +187,9 @@ impl ClusterMembership {
 
     /// Validates and constructs a [`SplitPlan`] for `region_id` along `axis`.
     ///
-    /// Defaults `coord` to the region's midpoint along `axis` and `target_node` to the first
-    /// available idle Standby node. Rejects splits where either half is smaller than `min_extent`.
+    /// Defaults `coord` to the region's midpoint along `axis` and `target_node` to an idle
+    /// Standby node if available, otherwise the least-loaded alive server. Rejects splits
+    /// where either half is smaller than `min_extent`.
     pub fn plan_split(
         &self,
         region_id: RegionId,
@@ -229,21 +230,11 @@ impl ClusterMembership {
                 if !self.is_alive(id) {
                     return Err(format!("Target node #{id} is not alive"));
                 }
-                if id == assignment.primary {
-                    return Err(format!(
-                        "Target node #{id} already owns region #{region_id}; choose a different node"
-                    ));
-                }
                 id
             }
             None => self
-                .standby_nodes()
-                .into_iter()
-                .find(|&id| id != assignment.primary)
-                .ok_or_else(|| {
-                    "No idle standby node available for split (specify a target node_id explicitly)"
-                        .to_owned()
-                })?,
+                .least_loaded_split_target(assignment.primary)
+                .ok_or_else(|| "No alive server available for split".to_owned())?,
         };
 
         let new_id = self.next_region_id();
@@ -252,6 +243,72 @@ impl ClusterMembership {
             target_node: chosen_target,
             kept_region: Region::new(region_id, kept_bounds),
             new_region: Region::new(new_id, new_bounds),
+            next_epoch: self.topology_epoch + 1,
+        })
+    }
+
+    /// Selects the preferred target server for a newly split region:
+    /// idle Standby nodes (`0` regions) first, then the least-loaded alive server
+    /// (preferring a server other than `source_node` on ties).
+    fn least_loaded_split_target(&self, source_node: NodeId) -> Option<NodeId> {
+        let alive = self.alive_member_ids();
+        alive.into_iter().min_by_key(|&id| {
+            let load = self.owned_region_count(id);
+            (load, id == source_node, id)
+        })
+    }
+
+    /// Counts how many active regions are currently assigned to `node_id` as primary.
+    #[must_use]
+    pub fn owned_region_count(&self, node_id: NodeId) -> usize {
+        self.assignments
+            .values()
+            .filter(|a| a.primary == node_id)
+            .count()
+    }
+
+    /// Computes the next single [`MovePlan`] needed to balance region counts evenly across
+    /// all alive servers (`max_load - min_load <= 1`), or `None` if already balanced.
+    ///
+    /// When the least-loaded server's `initial_region` is currently held by the most-loaded
+    /// server, that region is moved first (restoring a restarted node's original region when
+    /// possible); otherwise the highest [`RegionId`] on the most-loaded server is moved.
+    #[must_use]
+    pub fn next_rebalance_move(&self) -> Option<MovePlan> {
+        let alive = self.alive_member_ids();
+        if alive.len() < 2 || self.assignments.is_empty() {
+            return None;
+        }
+
+        let (min_node, min_load) = alive
+            .iter()
+            .copied()
+            .map(|id| (id, self.owned_region_count(id)))
+            .min_by_key(|&(id, load)| (load, id))?;
+        let (max_node, max_load) = alive
+            .iter()
+            .copied()
+            .map(|id| (id, self.owned_region_count(id)))
+            .max_by_key(|&(id, load)| (load, id))?;
+
+        if max_load < min_load + 2 || max_node == min_node {
+            return None;
+        }
+
+        let preferred_region = self
+            .member(min_node)
+            .map(|m| m.initial_region)
+            .filter(|&rid| rid != 0);
+
+        let owned_by_max = self.regions_owned_by(max_node);
+        let chosen = preferred_region
+            .and_then(|rid| owned_by_max.iter().copied().find(|r| r.id == rid))
+            .or_else(|| owned_by_max.iter().copied().max_by_key(|r| r.id))?;
+
+        Some(MovePlan {
+            region: chosen,
+            source_node: max_node,
+            target_node: min_node,
             next_epoch: self.topology_epoch + 1,
         })
     }
@@ -693,5 +750,78 @@ mod tests {
         assert!(!membership.apply_topology_update(2, 0, &[]));
         assert_eq!(membership.topology_epoch, 1);
         assert_eq!(membership.primary_for(DEFAULT_REGION_B), Some(3));
+    }
+
+    #[test]
+    fn auto_rebalance_and_split_fallback_keep_region_counts_even() {
+        let mut membership = ClusterMembership::new();
+        membership.upsert_member(info(1, DEFAULT_REGION_A));
+        membership.upsert_member(info(2, DEFAULT_REGION_B));
+        membership.upsert_member(info(3, 0)); // Standby
+
+        // 2 regions across 3 servers -> already balanced ([1, 1, 0]); #3 stays Standby.
+        assert_eq!(membership.next_rebalance_move(), None);
+
+        // Split Region #1 -> #3 (goes to Standby #3): [1, 1, 1]
+        let s1 = membership
+            .plan_split(DEFAULT_REGION_A, SplitAxis::Y, None, None, 480.0)
+            .unwrap();
+        assert_eq!(s1.target_node, 3);
+        membership.commit_split(&s1);
+        assert_eq!(membership.next_rebalance_move(), None);
+
+        // Split Region #2 with NO standby left -> falls back to least-loaded non-source node (#1 or #3).
+        let s2 = membership
+            .plan_split(DEFAULT_REGION_B, SplitAxis::Y, None, None, 480.0)
+            .unwrap();
+        assert_ne!(s2.target_node, 2);
+        membership.commit_split(&s2);
+        // 4 regions across 3 servers -> [2, 1, 1], balanced (max - min == 1).
+        assert_eq!(membership.next_rebalance_move(), None);
+
+        // 4th server joins (0 regions) -> [2, 1, 1, 0] -> next_rebalance_move moves 1 region from the 2-region server to #4!
+        membership.upsert_member(info(4, 0));
+        let mv = membership.next_rebalance_move().expect("should rebalance");
+        assert_eq!(mv.source_node, s2.target_node);
+        assert_eq!(mv.target_node, 4);
+        membership.commit_move(&mv);
+        assert_eq!(membership.owned_region_count(1), 1);
+        assert_eq!(membership.owned_region_count(2), 1);
+        assert_eq!(membership.owned_region_count(3), 1);
+        assert_eq!(membership.owned_region_count(4), 1);
+        assert_eq!(membership.next_rebalance_move(), None);
+
+        // 5th server joins -> servers > regions ([1, 1, 1, 1, 0]) -> stays Standby!
+        membership.upsert_member(info(5, 0));
+        assert_eq!(membership.next_rebalance_move(), None);
+        assert_eq!(membership.standby_nodes(), vec![5]);
+
+        // Crash 3 servers so only #1 holds all 4 regions ([4]), then rejoin #2 -> multi-step
+        // rebalance moves 2 regions ([4, 0] -> [3, 1] -> [2, 2]), preferring #2's initial_region first.
+        membership.reassign_failed_node(5);
+        membership.reassign_failed_node(4);
+        membership.reassign_failed_node(3);
+        membership.reassign_failed_node(2);
+        assert_eq!(membership.owned_region_count(1), 4);
+
+        membership.upsert_member(info(2, DEFAULT_REGION_B));
+        let mv1 = membership
+            .next_rebalance_move()
+            .expect("step 1: [4, 0] -> [3, 1]");
+        assert_eq!(mv1.source_node, 1);
+        assert_eq!(mv1.target_node, 2);
+        assert_eq!(mv1.region.id, DEFAULT_REGION_B);
+        membership.commit_move(&mv1);
+
+        let mv2 = membership
+            .next_rebalance_move()
+            .expect("step 2: [3, 1] -> [2, 2]");
+        assert_eq!(mv2.source_node, 1);
+        assert_eq!(mv2.target_node, 2);
+        membership.commit_move(&mv2);
+
+        assert_eq!(membership.owned_region_count(1), 2);
+        assert_eq!(membership.owned_region_count(2), 2);
+        assert_eq!(membership.next_rebalance_move(), None);
     }
 }

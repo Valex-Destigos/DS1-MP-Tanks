@@ -123,7 +123,7 @@ fn parse_move(args: &[&str]) -> Result<AdminCommand, String> {
 pub const fn help_text() -> &'static str {
     "Matchmaster admin commands:\n\
      - status                                        Show active regions, tank counts, and standby nodes\n\
-     - split <region_id> <x|y> [coord|mid] [node_id] Split a region along X or Y onto a standby/target node\n\
+     - split <region_id> <x|y> [coord|mid] [node_id] Split a region along X or Y onto a standby/least-loaded/target node\n\
      - merge <region_id_1> <region_id_2>             Merge two edge-adjacent regions into region_id_1\n\
      - move <region_id> <node_id>                    Migrate a region wholesale to another alive node\n\
      - help                                          Show this command summary"
